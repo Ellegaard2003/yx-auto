@@ -222,6 +222,45 @@ async function 请求优选API(urls, 默认端口 = '443', 超时时间 = 3000) 
     return Array.from(results);
 }
 
+// 从原始订阅链接获取流量信息
+async function fetchSubscriptionUserInfo(originalSubUrl) {
+    if (!originalSubUrl) return null;
+
+    try {
+        const response = await fetch(originalSubUrl, {
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+            }
+        });
+
+        if (!response.ok) return null;
+
+        const html = await response.text();
+
+        // 解析HTML中的data属性
+        const templateMatch = html.match(/<template[^>]*id="subscription-data"[^>]*>/);
+        if (!templateMatch) return null;
+
+        const templateTag = templateMatch[0];
+
+        // 提取各个data属性
+        const uploadMatch = templateTag.match(/data-uploadbyte="(\d+)"/);
+        const downloadMatch = templateTag.match(/data-downloadbyte="(\d+)"/);
+        const totalMatch = templateTag.match(/data-totalbyte="(\d+)"/);
+        const expireMatch = templateTag.match(/data-expire="(\d+)"/);
+
+        return {
+            upload: uploadMatch ? parseInt(uploadMatch[1]) : 0,
+            download: downloadMatch ? parseInt(downloadMatch[1]) : 0,
+            total: totalMatch ? parseInt(totalMatch[1]) : 0,
+            expire: expireMatch ? parseInt(expireMatch[1]) : 0
+        };
+    } catch (error) {
+        console.error('获取订阅用户信息失败:', error);
+        return null;
+    }
+}
+
 // 从GitHub获取优选IP（保留原有功能，同时支持优选API）
 async function fetchAndParseNewIPs(piu) {
     const url = piu || defaultIPURL;
@@ -495,6 +534,13 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
     const target = url.searchParams.get('target') || 'base64';
     const wsPath = customPath || '/';
 
+    // 获取原始订阅链接（如果提供）
+    const originalSubUrl = url.searchParams.get('originalSub');
+    let userInfo = null;
+    if (originalSubUrl) {
+        userInfo = await fetchSubscriptionUserInfo(originalSubUrl);
+    }
+
     async function addNodesFromList(list) {
         // 确保至少有一个协议被启用
         const hasProtocol = evEnabled || etEnabled || vmEnabled;
@@ -664,12 +710,25 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
             subscriptionContent = btoa(finalLinks.join('\n'));
     }
 
-    return new Response(subscriptionContent, {
-        headers: {
-            'Content-Type': contentType,
-            'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
-        },
-    });
+    // 构建响应头
+    const headers = {
+        'Content-Type': contentType,
+        'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+    };
+
+    // 添加subscription-userinfo响应头
+    if (userInfo) {
+        const userInfoParts = [];
+        userInfoParts.push(`upload=${userInfo.upload}`);
+        userInfoParts.push(`download=${userInfo.download}`);
+        userInfoParts.push(`total=${userInfo.total}`);
+        if (userInfo.expire > 0) {
+            userInfoParts.push(`expire=${userInfo.expire}`);
+        }
+        headers['subscription-userinfo'] = userInfoParts.join('; ');
+    }
+
+    return new Response(subscriptionContent, { headers });
 }
 
 // 生成Clash配置（简化版，返回YAML格式）
@@ -1256,6 +1315,15 @@ function generateHomePage(scuValue) {
                 <small style="display: block; margin-top: 6px; color: #86868b; font-size: 13px;">自定义WebSocket路径，例如：/v2ray 或 /</small>
             </div>
             
+            <div class="form-group">
+                <label>
+                    <span class="info-icon" data-tip="填入原始订阅链接，自动获取流量信息并添加到响应头">i</span>
+                    原始订阅链接（可选）
+                </label>
+                <input type="text" id="originalSub" placeholder="留空则不添加流量信息">
+                <small>填入原始订阅链接（如3X-UI面板订阅），自动添加流量信息到响应头</small>
+            </div>
+            
             <div class="list-item" onclick="toggleSwitch('switchDomain')">
                 <div>
                     <div class="list-item-label">启用优选域名</div>
@@ -1473,6 +1541,7 @@ function generateHomePage(scuValue) {
             const ispTelecom = document.getElementById('ispTelecom').checked;
             
             const githubUrl = document.getElementById('githubUrl').value.trim();
+            const originalSub = document.getElementById('originalSub').value.trim();
             
             const currentUrl = new URL(window.location.href);
             const baseUrl = currentUrl.origin;
@@ -1481,6 +1550,11 @@ function generateHomePage(scuValue) {
             // 添加GitHub优选URL
             if (githubUrl) {
                 subscriptionUrl += \`&piu=\${encodeURIComponent(githubUrl)}\`;
+            }
+            
+            // 添加原始订阅链接
+            if (originalSub) {
+                subscriptionUrl += \`&originalSub=\${encodeURIComponent(originalSub)}\`;
             }
             
             // 添加协议选择
