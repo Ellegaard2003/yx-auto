@@ -704,6 +704,22 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
         finalLinks.push(errorLink);
     }
 
+    // 如果有流量信息，在第一个节点备注中添加流量信息
+    if (userInfo && finalLinks.length > 0) {
+        const firstLink = finalLinks[0];
+        const linkParts = firstLink.split('#');
+        if (linkParts.length === 2) {
+            const originalRemark = decodeURIComponent(linkParts[1]);
+            const uploadMB = (userInfo.upload / 1024 / 1024).toFixed(2);
+            const downloadMB = (userInfo.download / 1024 / 1024).toFixed(2);
+            const totalGB = userInfo.total > 0 ? (userInfo.total / 1024 / 1024 / 1024).toFixed(2) + 'GB' : '∞';
+            const expireInfo = userInfo.expire > 0 ? new Date(userInfo.expire).toLocaleDateString('zh-CN') : '无期限';
+            const trafficInfo = `[↑${uploadMB}MB ↓${downloadMB}MB 总${totalGB} 到期${expireInfo}]`;
+            finalLinks[0] = `${linkParts[0]}#${encodeURIComponent(trafficInfo + ' ' + originalRemark)}`;
+            console.log('[Sub] 已在第一个节点添加流量信息');
+        }
+    }
+
     let subscriptionContent;
     let contentType = 'text/plain; charset=utf-8';
 
