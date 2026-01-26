@@ -224,24 +224,36 @@ async function 请求优选API(urls, 默认端口 = '443', 超时时间 = 3000) 
 
 // 从原始订阅链接获取流量信息
 async function fetchSubscriptionUserInfo(originalSubUrl) {
-    if (!originalSubUrl) return null;
+    if (!originalSubUrl) {
+        console.log('[UserInfo] 未提供原始订阅链接');
+        return null;
+    }
 
     try {
+        console.log('[UserInfo] 正在获取:', originalSubUrl);
         const response = await fetch(originalSubUrl, {
             headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
             }
         });
 
-        if (!response.ok) return null;
+        if (!response.ok) {
+            console.log('[UserInfo] 请求失败:', response.status);
+            return null;
+        }
 
         const html = await response.text();
+        console.log('[UserInfo] HTML长度:', html.length);
 
         // 解析HTML中的data属性
         const templateMatch = html.match(/<template[^>]*id="subscription-data"[^>]*>/);
-        if (!templateMatch) return null;
+        if (!templateMatch) {
+            console.log('[UserInfo] 未找到subscription-data模板');
+            return null;
+        }
 
         const templateTag = templateMatch[0];
+        console.log('[UserInfo] 找到模板标签');
 
         // 提取各个data属性
         const uploadMatch = templateTag.match(/data-uploadbyte="(\d+)"/);
@@ -249,14 +261,17 @@ async function fetchSubscriptionUserInfo(originalSubUrl) {
         const totalMatch = templateTag.match(/data-totalbyte="(\d+)"/);
         const expireMatch = templateTag.match(/data-expire="(\d+)"/);
 
-        return {
+        const userInfo = {
             upload: uploadMatch ? parseInt(uploadMatch[1]) : 0,
             download: downloadMatch ? parseInt(downloadMatch[1]) : 0,
             total: totalMatch ? parseInt(totalMatch[1]) : 0,
             expire: expireMatch ? parseInt(expireMatch[1]) : 0
         };
+
+        console.log('[UserInfo] 解析成功:', JSON.stringify(userInfo));
+        return userInfo;
     } catch (error) {
-        console.error('获取订阅用户信息失败:', error);
+        console.error('[UserInfo] 获取失败:', error.message);
         return null;
     }
 }
@@ -536,9 +551,11 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
 
     // 获取原始订阅链接（如果提供）
     const originalSubUrl = url.searchParams.get('originalSub');
+    console.log('[Sub] originalSub参数:', originalSubUrl);
     let userInfo = null;
     if (originalSubUrl) {
         userInfo = await fetchSubscriptionUserInfo(originalSubUrl);
+        console.log('[Sub] userInfo结果:', userInfo ? JSON.stringify(userInfo) : 'null');
     }
 
     async function addNodesFromList(list) {
@@ -693,7 +710,7 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
     switch (target.toLowerCase()) {
         case 'clash':
         case 'clashr':
-            subscriptionContent = generateClashConfig(finalLinks);
+            subscriptionContent = generateClashConfig(finalLinks, userInfo);
             contentType = 'text/yaml; charset=utf-8';
             break;
         case 'surge':
@@ -726,14 +743,32 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
             userInfoParts.push(`expire=${userInfo.expire}`);
         }
         headers['subscription-userinfo'] = userInfoParts.join('; ');
+        console.log('[Sub] 已添加subscription-userinfo响应头:', headers['subscription-userinfo']);
+    } else {
+        console.log('[Sub] userInfo为空，未添加subscription-userinfo响应头');
     }
 
     return new Response(subscriptionContent, { headers });
 }
 
 // 生成Clash配置（简化版，返回YAML格式）
-function generateClashConfig(links) {
-    let yaml = 'port: 7890\n';
+function generateClashConfig(links, userInfo = null) {
+    let yaml = '';
+
+    // 添加流量信息注释
+    if (userInfo) {
+        yaml += `# Subscription User Info\n`;
+        yaml += `# Upload: ${userInfo.upload} bytes\n`;
+        yaml += `# Download: ${userInfo.download} bytes\n`;
+        yaml += `# Total: ${userInfo.total} bytes\n`;
+        if (userInfo.expire > 0) {
+            const expireDate = new Date(userInfo.expire).toISOString();
+            yaml += `# Expire: ${expireDate}\n`;
+        }
+        yaml += '\n';
+    }
+
+    yaml += 'port: 7890\n';
     yaml += 'socks-port: 7891\n';
     yaml += 'allow-lan: false\n';
     yaml += 'mode: rule\n';
