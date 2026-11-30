@@ -46,60 +46,32 @@ function getConfigValue(key, defaultValue) {
     return defaultValue || '';
 }
 
-// 计算 MD5（Workers 运行时支持，非 WebCrypto 标准算法）
-async function md5Hex(text) {
-    const buf = await crypto.subtle.digest('MD5', new TextEncoder().encode(text));
-    return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
-}
+// 从 CleanIP 获取美国优选 IP，按订阅启用的 IP 版本过滤。
+async function fetchDynamicIPs(ipv4Enabled = true, ipv6Enabled = true) {
+    if (!ipv4Enabled && !ipv6Enabled) return [];
 
-// 获取动态IP列表（支持IPv4/IPv6和运营商筛选）
-async function fetchDynamicIPs(ipv4Enabled = true, ipv6Enabled = true, ispMobile = true, ispUnicom = true, ispTelecom = true) {
-    const ispNames = {
-        ctcc: '电信',
-        cucc: '联通',
-        cmcc: '移动',
-        bgp: '多线',
-        ipv6: 'IPv6'
-    };
+    const response = await fetch('https://cleanip.io/api/cf-best-ip?region=US&count=50&format=txt', {
+        signal: AbortSignal.timeout(5000)
+    });
+    if (!response.ok) throw new Error(`CleanIP 请求失败：HTTP ${response.status}`);
 
-    try {
-        const time = String(Date.now());
-        const inner = await md5Hex(atob('RGRsVHh0TjBzVU91'));
-        const key = await md5Hex(inner + atob('NzBjbG91ZGZsYXJlYXBpa2V5') + time);
-        const response = await fetch(`${atob('aHR0cHM6Ly9hcGkudW91aW4uY29tL2luZGV4LnBocC9pbmRleC9DbG91ZGZsYXJl')}?key=${key}&time=${time}`, {
-            headers: { 'User-Agent': 'Mozilla/5.0' }
-        });
-        if (!response.ok) return [];
-        const data = await response.json();
-        const groups = data && data.data;
-        if (!groups) return [];
+    const nodes = [];
+    for (const line of (await response.text()).split(/\r?\n/)) {
+        // 上游以 IP:端口#备注 返回节点，保留端口，跳过非节点行。
+        const match = line.trim().match(/^(\[[\da-f:.]+\]|(?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})(?:#.*)?$/i);
+        if (!match) continue;
+        const [, address, portText] = match;
+        const port = Number(portText);
+        if (!port || !URL.canParse(`http://${address}:${port}`)) continue;
+        const isIPv6 = address.startsWith('[');
+        if (isIPv6 ? !ipv6Enabled : !ipv4Enabled) continue;
 
-        const results = [];
-        for (const groupKey of Object.keys(ispNames)) {
-            const isIPv6 = groupKey === 'ipv6';
-            if (isIPv6 && !ipv6Enabled) continue;
-            if (!isIPv6 && !ipv4Enabled) continue;
-
-            const isp = ispNames[groupKey];
-            if (isp === '移动' && !ispMobile) continue;
-            if (isp === '联通' && !ispUnicom) continue;
-            if (isp === '电信' && !ispTelecom) continue;
-
-            const group = groups[groupKey];
-            const info = group && Array.isArray(group.info) ? group.info : [];
-            let index = 0;
-            for (const entry of info) {
-                const ip = String(entry && entry.ip || '').trim();
-                if (!ip) continue;
-                index++;
-                // 接口不返回机房信息，用序号占位避免同线路节点重名
-                results.push({ isp: isp, ip: ip, colo: String(index).padStart(2, '0') });
-            }
-        }
-        return results;
-    } catch (e) {
-        return [];
+        // 多个节点的上游备注相同，用列表序号避免客户端按名称合并。
+        const name = `CleanIP-US-${String(nodes.length + 1).padStart(2, '0')}`;
+        nodes.push({ ip: isIPv6 ? address.slice(1, -1) : address, port, name });
     }
+    if (!nodes.length && ipv4Enabled) console.warn('[CleanIP] 未返回符合筛选条件的节点');
+    return nodes;
 }
 
 // 整理成数组
@@ -542,7 +514,7 @@ function generateLinksFromNewIPs(list, user, workerDomain, customPath = '/', for
 }
 
 // 生成订阅内容
-async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4Enabled, ipv6Enabled, ispMobile, ispUnicom, ispTelecom, evEnabled, etEnabled, vmEnabled, disableNonTLS, customPath, forcePort = null, echConfig = null) {
+async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4Enabled, ipv6Enabled, evEnabled, etEnabled, vmEnabled, disableNonTLS, customPath, forcePort = null, echConfig = null) {
     const url = new URL(request.url);
     const finalLinks = [];
     const workerDomain = url.hostname;  // workerDomain始终是请求的hostname
@@ -588,7 +560,7 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
     // 优选IP
     if (epi) {
         try {
-            const dynamicIPList = await fetchDynamicIPs(ipv4Enabled, ipv6Enabled, ispMobile, ispUnicom, ispTelecom);
+            const dynamicIPList = await fetchDynamicIPs(ipv4Enabled, ipv6Enabled);
             if (dynamicIPList.length > 0) {
                 await addNodesFromList(dynamicIPList);
             }
@@ -1465,24 +1437,6 @@ function generateHomePage(scuValue) {
                 </div>
             </div>
             
-            <div class="form-group">
-                <label>运营商选择</label>
-                <div style="display: flex; gap: 16px; flex-wrap: wrap; margin-top: 8px;">
-                    <label class="checkbox-label">
-                        <input type="checkbox" id="ispMobile" checked>
-                        <span>移动</span>
-                    </label>
-                    <label class="checkbox-label">
-                        <input type="checkbox" id="ispUnicom" checked>
-                        <span>联通</span>
-                    </label>
-                    <label class="checkbox-label">
-                        <input type="checkbox" id="ispTelecom" checked>
-                        <span>电信</span>
-                    </label>
-                </div>
-            </div>
-            
             <div class="list-item" onclick="toggleSwitch('switchTLS')" style="margin-top: 8px;">
                 <div>
                     <div class="list-item-label">仅TLS节点</div>
@@ -1619,9 +1573,6 @@ function generateHomePage(scuValue) {
             
             const ipv4Enabled = document.getElementById('ipv4Enabled').checked;
             const ipv6Enabled = document.getElementById('ipv6Enabled').checked;
-            const ispMobile = document.getElementById('ispMobile').checked;
-            const ispUnicom = document.getElementById('ispUnicom').checked;
-            const ispTelecom = document.getElementById('ispTelecom').checked;
             
             const githubUrl = document.getElementById('githubUrl').value.trim();
             const originalSub = document.getElementById('originalSub').value.trim();
@@ -1647,9 +1598,6 @@ function generateHomePage(scuValue) {
             
             if (!ipv4Enabled) subscriptionUrl += '&ipv4=no';
             if (!ipv6Enabled) subscriptionUrl += '&ipv6=no';
-            if (!ispMobile) subscriptionUrl += '&ispMobile=no';
-            if (!ispUnicom) subscriptionUrl += '&ispUnicom=no';
-            if (!ispTelecom) subscriptionUrl += '&ispTelecom=no';
             
             // 添加TLS控制（ECH 开启时也会在服务端强制仅 TLS）
             if (switches.switchTLS) subscriptionUrl += '&dkby=yes';
@@ -1850,10 +1798,7 @@ export default {
             const ipv4Enabled = url.searchParams.get('ipv4') !== 'no';
             const ipv6Enabled = url.searchParams.get('ipv6') !== 'no';
 
-            // 运营商选择
-            const ispMobile = url.searchParams.get('ispMobile') !== 'no';
-            const ispUnicom = url.searchParams.get('ispUnicom') !== 'no';
-            const ispTelecom = url.searchParams.get('ispTelecom') !== 'no';
+            // CleanIP 不按运营商分组，旧订阅链接里的运营商参数无需处理。
             // TLS控制（ECH 开启时强制仅 TLS）
             let disableNonTLS = url.searchParams.get('dkby') === 'yes';
             const echParam = url.searchParams.get('ech');
@@ -1870,7 +1815,7 @@ export default {
             // 自定义路径
             const customPath = url.searchParams.get('path') || '/';
 
-            return await handleSubscriptionRequest(request, uuid, domain, piu, ipv4Enabled, ipv6Enabled, ispMobile, ispUnicom, ispTelecom, evEnabled, etEnabled, vmEnabled, disableNonTLS, customPath, forcePort, echConfig);
+            return await handleSubscriptionRequest(request, uuid, domain, piu, ipv4Enabled, ipv6Enabled, evEnabled, etEnabled, vmEnabled, disableNonTLS, customPath, forcePort, echConfig);
         }
 
         return new Response('Not Found', { status: 404 });
