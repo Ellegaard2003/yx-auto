@@ -46,32 +46,62 @@ function getConfigValue(key, defaultValue) {
     return defaultValue || '';
 }
 
-// 从 CleanIP 获取美国优选 IP，按订阅启用的 IP 版本过滤。
-async function fetchDynamicIPs(ipv4Enabled = true, ipv6Enabled = true) {
+// 从 CleanIP 获取 8443 优选 IP，按订阅启用的运营商和 IP 版本过滤。
+async function fetchDynamicIPs(ipv4Enabled, ipv6Enabled, operators) {
     if (!ipv4Enabled && !ipv6Enabled) return [];
 
-    const response = await fetch('https://cleanip.io/api/cf-best-ip?region=US&count=50&format=txt', {
-        signal: AbortSignal.timeout(5000)
-    });
-    if (!response.ok) throw new Error(`CleanIP 请求失败：HTTP ${response.status}`);
+    const labels = { telecom: '电信', unicom: '联通', mobile: '移动', other: '其他' };
+    const carriers = ['telecom', 'unicom', 'mobile'];
+    const selectedCarriers = carriers.filter(carrier => operators[carrier]);
 
+    // 「全部」已包含各运营商。需要「其他」时请求一次总表；总表失败再请求已选运营商。
+    const all = operators.other ? await fetchSource('all') : [];
+    const sourceNodes = all.length ? all : (await Promise.all(selectedCarriers.map(fetchSource))).flat();
     const nodes = [];
-    for (const line of (await response.text()).split(/\r?\n/)) {
-        // 上游以 IP:端口#备注 返回节点，保留端口，跳过非节点行。
-        const match = line.trim().match(/^(\[[\da-f:.]+\]|(?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})(?:#.*)?$/i);
-        if (!match) continue;
-        const [, address, portText] = match;
-        const port = Number(portText);
-        if (!port || !URL.canParse(`http://${address}:${port}`)) continue;
+    const seen = new Set();
+    const counts = { telecom: 0, unicom: 0, mobile: 0, other: 0 };
+    for (const { address, port, carrier } of sourceNodes) {
+        if (!operators[carrier]) continue;
         const isIPv6 = address.startsWith('[');
         if (isIPv6 ? !ipv6Enabled : !ipv4Enabled) continue;
-
+        // 同一 IP 可能同时被多个运营商推荐，先按选择筛选，再按地址和端口去重。
+        const endpoint = `${address}:${port}`;
+        if (seen.has(endpoint)) continue;
+        seen.add(endpoint);
         // 多个节点的上游备注相同，用列表序号避免客户端按名称合并。
-        const name = `CleanIP-US-${String(nodes.length + 1).padStart(2, '0')}`;
+        const name = `CleanIP-${labels[carrier]}-${String(++counts[carrier]).padStart(2, '0')}`;
         nodes.push({ ip: isIPv6 ? address.slice(1, -1) : address, port, name });
     }
-    if (!nodes.length && ipv4Enabled) console.warn('[CleanIP] 未返回符合筛选条件的节点');
     return nodes;
+
+    async function fetchSource(source) {
+        const isp = source === 'all' ? '' : `&isp=${source}`;
+        try {
+            const response = await fetch(`https://cleanip.io/api/cf-best-ip?format=txt${isp}&port=8443`, {
+                signal: AbortSignal.timeout(5000)
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const rows = [];
+            for (const line of (await response.text()).split(/\r?\n/)) {
+                // 上游以 IP:端口#备注 返回节点，保留端口，跳过非节点行。
+                const match = line.trim().match(/^(\[[\da-f:.]+\]|(?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})(?:#(.*))?$/i);
+                if (!match) continue;
+                const [, address, portText, remark = ''] = match;
+                const port = Number(portText);
+                if (!port || !URL.canParse(`http://${address}:${port}`)) continue;
+                // 专用列表以接口确定运营商；总表以备注确定，全网、IPv6 和未标记行归入「其他」。
+                const parts = remark.split('|');
+                const label = (parts[1] ?? parts[0]).trim();
+                const carrier = source === 'all' ? carriers.find(key => labels[key] === label) ?? 'other' : source;
+                rows.push({ address, port, carrier });
+            }
+            if (!rows.length) console.warn(`[CleanIP] ${source} 未返回有效节点`);
+            return rows;
+        } catch (error) {
+            console.warn(`[CleanIP] ${source} 取源失败：${error.message}`);
+            return [];
+        }
+    }
 }
 
 // 整理成数组
@@ -514,7 +544,7 @@ function generateLinksFromNewIPs(list, user, workerDomain, customPath = '/', for
 }
 
 // 生成订阅内容
-async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4Enabled, ipv6Enabled, evEnabled, etEnabled, vmEnabled, disableNonTLS, customPath, forcePort = null, echConfig = null) {
+async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4Enabled, ipv6Enabled, operators, evEnabled, etEnabled, vmEnabled, disableNonTLS, customPath, forcePort = null, echConfig = null) {
     const url = new URL(request.url);
     const finalLinks = [];
     const workerDomain = url.hostname;  // workerDomain始终是请求的hostname
@@ -547,6 +577,14 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
         }
     }
 
+    // 自定义和 GitHub IP 按来源备注识别运营商，没有明确标记的归入「其他」。
+    function isIPOperatorEnabled({ name }) {
+        if (/移动|\b(?:CMCC|China Mobile)\b/i.test(name)) return operators.mobile;
+        if (/联通|\b(?:CUCC|China Unicom)\b/i.test(name)) return operators.unicom;
+        if (/电信|\b(?:CTCC|China Telecom)\b/i.test(name)) return operators.telecom;
+        return operators.other;
+    }
+
     // 原生地址
     const nativeList = [{ ip: workerDomain, isp: '原生地址' }];
     await addNodesFromList(nativeList);
@@ -560,7 +598,7 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
     // 优选IP
     if (epi) {
         try {
-            const dynamicIPList = await fetchDynamicIPs(ipv4Enabled, ipv6Enabled);
+            const dynamicIPList = await fetchDynamicIPs(ipv4Enabled, ipv6Enabled, operators);
             if (dynamicIPList.length > 0) {
                 await addNodesFromList(dynamicIPList);
             }
@@ -601,7 +639,7 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
                         const useVL = hasProtocol ? evEnabled : true;
 
                         if (useVL) {
-                            finalLinks.push(...generateLinksFromNewIPs(IP列表, user, nodeDomain, wsPath, forcePort, echConfig));
+                            finalLinks.push(...generateLinksFromNewIPs(IP列表.filter(isIPOperatorEnabled), user, nodeDomain, wsPath, forcePort, echConfig));
                         }
                     }
                 }
@@ -650,7 +688,7 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
                         const useVL = hasProtocol ? evEnabled : true;
 
                         if (useVL) {
-                            finalLinks.push(...generateLinksFromNewIPs(IP列表, user, nodeDomain, wsPath, forcePort, echConfig));
+                            finalLinks.push(...generateLinksFromNewIPs(IP列表.filter(isIPOperatorEnabled), user, nodeDomain, wsPath, forcePort, echConfig));
                         }
                     }
                 }
@@ -662,7 +700,7 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
                     const useVL = hasProtocol ? evEnabled : true;
 
                     if (useVL) {
-                        finalLinks.push(...generateLinksFromNewIPs(newIPList, user, nodeDomain, wsPath, forcePort, echConfig));
+                        finalLinks.push(...generateLinksFromNewIPs(newIPList.filter(isIPOperatorEnabled), user, nodeDomain, wsPath, forcePort, echConfig));
                     }
                 }
             }
@@ -768,8 +806,10 @@ function generateClashConfig(links, userInfo = null) {
     links.forEach((link, index) => {
         const name = decodeURIComponent(link.split('#')[1] || `节点${index + 1}`);
         proxyNames.push(name);
-        const server = link.match(/@([^:]+):(\d+)/)?.[1] || '';
-        const port = link.match(/@[^:]+:(\d+)/)?.[1] || '443';
+        // 订阅链接用方括号包住 IPv6；Clash 的 server 和 port 各自单独填写。
+        const endpoint = link.match(/@(\[[\da-f:.]+\]|[^:]+):(\d+)/i);
+        const server = endpoint?.[1].replace(/^\[|\]$/g, '') || '';
+        const port = endpoint?.[2] || '443';
         const uuid = link.match(/vless:\/\/([^@]+)@/)?.[1] || '';
         const tls = link.includes('security=tls');
         const path = link.match(/path=([^&#]+)/)?.[1] || '/';
@@ -1437,6 +1477,17 @@ function generateHomePage(scuValue) {
                 </div>
             </div>
             
+            <div class="form-group">
+                <label>运营商选择</label>
+                <div style="display: flex; gap: 16px; flex-wrap: wrap; margin-top: 8px;">
+                    <label class="checkbox-label"><input type="checkbox" id="ispMobile" checked><span>移动</span></label>
+                    <label class="checkbox-label"><input type="checkbox" id="ispUnicom" checked><span>联通</span></label>
+                    <label class="checkbox-label"><input type="checkbox" id="ispTelecom" checked><span>电信</span></label>
+                    <label class="checkbox-label"><input type="checkbox" id="ispOther" checked><span>其他</span></label>
+                </div>
+                <small>全网、未标记运营商的优选 IP 归入「其他」。</small>
+            </div>
+
             <div class="list-item" onclick="toggleSwitch('switchTLS')" style="margin-top: 8px;">
                 <div>
                     <div class="list-item-label">仅TLS节点</div>
@@ -1598,6 +1649,10 @@ function generateHomePage(scuValue) {
             
             if (!ipv4Enabled) subscriptionUrl += '&ipv4=no';
             if (!ipv6Enabled) subscriptionUrl += '&ipv6=no';
+            // 默认包含所有运营商，只把取消勾选的分类写入订阅链接。
+            for (const id of ['ispMobile', 'ispUnicom', 'ispTelecom', 'ispOther']) {
+                if (!document.getElementById(id).checked) subscriptionUrl += '&' + id + '=no';
+            }
             
             // 添加TLS控制（ECH 开启时也会在服务端强制仅 TLS）
             if (switches.switchTLS) subscriptionUrl += '&dkby=yes';
@@ -1798,7 +1853,13 @@ export default {
             const ipv4Enabled = url.searchParams.get('ipv4') !== 'no';
             const ipv6Enabled = url.searchParams.get('ipv6') !== 'no';
 
-            // CleanIP 不按运营商分组，旧订阅链接里的运营商参数无需处理。
+            // 旧订阅链接未指定的运营商分类默认开启。
+            const operators = {
+                mobile: url.searchParams.get('ispMobile') !== 'no',
+                unicom: url.searchParams.get('ispUnicom') !== 'no',
+                telecom: url.searchParams.get('ispTelecom') !== 'no',
+                other: url.searchParams.get('ispOther') !== 'no'
+            };
             // TLS控制（ECH 开启时强制仅 TLS）
             let disableNonTLS = url.searchParams.get('dkby') === 'yes';
             const echParam = url.searchParams.get('ech');
@@ -1815,7 +1876,7 @@ export default {
             // 自定义路径
             const customPath = url.searchParams.get('path') || '/';
 
-            return await handleSubscriptionRequest(request, uuid, domain, piu, ipv4Enabled, ipv6Enabled, evEnabled, etEnabled, vmEnabled, disableNonTLS, customPath, forcePort, echConfig);
+            return await handleSubscriptionRequest(request, uuid, domain, piu, ipv4Enabled, ipv6Enabled, operators, evEnabled, etEnabled, vmEnabled, disableNonTLS, customPath, forcePort, echConfig);
         }
 
         return new Response('Not Found', { status: 404 });
