@@ -699,10 +699,20 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
     switch (target) {
         case 'mihomo':
         case 'clash':
-        case 'clashr':
-            subscriptionContent = generateClashConfig(finalLinks, userInfo);
+        case 'clashr': {
+            const policy = url.searchParams.get('rules') || 'simple';
+            if (!['simple', 'classic'].includes(policy)) return new Response('未知分流模板', { status: 400 });
+            const template = policy === 'classic' ? await getClassicTemplate(url.origin) : null;
+            // 新模板暂不可用时不要用精简规则覆盖客户端已有的分流策略。
+            if (policy === 'classic' && !template) {
+                return new Response('经典模板暂不可用，请稍后重试或选择精简分流', {
+                    status: 503, headers: { 'Cache-Control': 'no-store', 'Retry-After': '300' }
+                });
+            }
+            subscriptionContent = generateClashConfig(finalLinks, userInfo, template);
             contentType = 'text/yaml; charset=utf-8';
             break;
+        }
         case 'surge':
         case 'surge2':
         case 'surge3':
@@ -785,8 +795,145 @@ function parseMihomoProxy(link) {
     return proxy;
 }
 
+// 模板请求只使用文档保留地址和固定示例密码。此函数不接收用户请求、节点或订阅地址。
+const TEMPLATE_NODE = 'YXTemplateProbe';
+
+async function fetchClassicTemplate() {
+    const placeholder = 'ss://' + btoa('aes-128-gcm:template-example').replace(/=+$/, '')
+        + '@192.0.2.1:443#' + TEMPLATE_NODE;
+    const params = new URLSearchParams({
+        target: 'clash', url: placeholder, insert: 'false', emoji: 'true', list: 'false',
+        xudp: 'false', udp: 'false', tfo: 'false', expand: 'true', scv: 'false',
+        fdn: 'false', new_name: 'true'
+    });
+    const response = await fetch('https://url.v1.mk/sub?' + params, {
+        headers: { 'User-Agent': 'Mihomo' },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(8000)
+    });
+    if (!response.ok) throw new Error('无法下载分流模板');
+    return parseClassicTemplate(await response.text());
+}
+
+// 只接受该服务的分组列表和逐行规则。不要拼接第三方 YAML，也不继承节点、DNS 或控制端口。
+function parseClassicTemplate(text) {
+    const lines = text.replace(/\r/g, '').split('\n');
+    const start = lines.indexOf('proxy-groups:');
+    const end = lines.indexOf('rules:');
+    if (start < 0 || end <= start || end - start > 1500) throw new Error('缺少分组');
+    const groups = [];
+    const targets = new Set(['DIRECT', 'REJECT']);
+    let group;
+    for (const line of lines.slice(start + 1, end)) {
+        if (!line.trim()) continue;
+        if (line.startsWith('  - name: ')) {
+            const name = line.slice(10).trim();
+            if (!name || name.length > 120 || name.includes(',') || targets.has(name) || name === TEMPLATE_NODE) {
+                throw new Error('分组名称无效');
+            }
+            targets.add(name);
+            group = { name, proxies: [] };
+            groups.push(group);
+        } else if (group && line.startsWith('    type: ')) {
+            group.type = line.slice(10).trim();
+        } else if (group && line.startsWith('      - ')) {
+            group.proxies.push(line.slice(8).trim());
+        } else if (group && /^    interval: \d+$/.test(line)) {
+            group.interval = Number(line.slice(14));
+        } else if (line !== '    proxies:' && !line.startsWith('    url: ')) {
+            throw new Error('不支持的分组属性');
+        }
+    }
+    // 仅允许引用组内节点、内置策略或其它已知分组，防止引入外部节点和循环依赖。
+    const byName = new Map(groups.map(g => [g.name, g]));
+    const visited = new Set();
+    const active = new Set();
+    function visit(g) {
+        if (visited.has(g)) return;
+        if (active.has(g)) throw new Error('分组循环引用');
+        active.add(g);
+        if (!['select', 'url-test'].includes(g.type) || !g.proxies.length) throw new Error('分组无效');
+        if (g.type === 'url-test') {
+            g.url = 'https://www.gstatic.com/generate_204';
+            if (!(g.interval >= 60 && g.interval <= 86400)) g.interval = 300;
+        } else {
+            delete g.interval;
+        }
+        for (const ref of g.proxies) {
+            if (ref === TEMPLATE_NODE || ref === 'DIRECT' || ref === 'REJECT') continue;
+            if (!byName.has(ref)) throw new Error('分组引用了未知节点');
+            visit(byName.get(ref));
+        }
+        active.delete(g);
+        visited.add(g);
+    }
+    groups.forEach(visit);
+    if (!groups.some(g => g.proxies.includes(TEMPLATE_NODE))) throw new Error('缺少占位节点');
+
+    // 保留上游匹配顺序，只接收内联规则和已校验的目标，不加载远程规则集或脚本。
+    const rules = [];
+    const allowed = new Set(['DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'IP-CIDR', 'IP-CIDR6', 'GEOIP', 'PROCESS-NAME']);
+    for (let i = end + 1; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line.trim()) continue;
+        if (!line.startsWith('  - ') || line.length > 1024 || rules.length >= 30000) throw new Error('规则格式无效');
+        const rule = line.slice(4).trim();
+        const parts = rule.split(',');
+        if (parts[0] === 'MATCH') {
+            if (parts.length !== 2 || !targets.has(parts[1])) throw new Error('兜底策略无效');
+        } else if (!allowed.has(parts[0]) || !parts[1] || !targets.has(parts[2]) ||
+                !(parts.length === 3 || (parts.length === 4 && parts[3] === 'no-resolve'))) {
+            throw new Error('不支持的规则');
+        }
+        if (rules.at(-1)?.startsWith('MATCH,')) throw new Error('兜底策略必须位于末尾');
+        rules.push(rule);
+    }
+    if (rules.length < 2 || !rules.at(-1).startsWith('MATCH,')) throw new Error('规则不完整');
+    return { groups, rules };
+}
+
+// 边缘缓存只保存去除节点后的公共模板；6 小时更新，短暂故障最多沿用 7 天前的有效版本。
+async function getClassicTemplate(origin) {
+    const cache = globalThis.caches?.default;
+    const key = origin + '/.yx-cache/classic-v1';
+    let previous;
+    if (cache) {
+        try {
+            const hit = await cache.match(key);
+            if (hit) previous = await hit.json();
+        } catch {
+            // 缓存不可用时直接拉取，不改变模板请求内容。
+        }
+    }
+    if (previous && Date.now() - previous.time < 6 * 3600000) return previous.template;
+    try {
+        const template = await fetchClassicTemplate();
+        if (cache) {
+            const body = JSON.stringify({ time: Date.now(), template });
+            await cache.put(key, new Response(body, {
+                headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=604800' }
+            })).catch(() => console.warn('[Template] 缓存不可用'));
+        }
+        return template;
+    } catch (error) {
+        console.warn('[Template] 公共模板获取失败:', error.message);
+        if (previous && Date.now() - previous.time < 7 * 86400000) return previous.template;
+        return null;
+    }
+}
+
+function renderClassicTemplate({ groups, rules }, proxyNames) {
+    // 占位符只在组成员列表中展开。节点名与订阅参数不会进入模板请求或共享缓存。
+    const expanded = groups.map(group => ({
+        ...group,
+        proxies: group.proxies.flatMap(name => name === TEMPLATE_NODE ? proxyNames : [name])
+    }));
+    return '\nproxy-groups:\n' + expanded.map(g => '  - ' + JSON.stringify(g)).join('\n')
+        + '\n\nrules:\n' + rules.map(rule => '  - ' + JSON.stringify(rule)).join('\n') + '\n';
+}
+
 // 生成Clash配置（简化版，返回YAML格式）
-function generateClashConfig(links, userInfo = null) {
+function generateClashConfig(links, userInfo = null, template = null) {
     let yaml = '';
 
     // 添加流量信息注释
@@ -811,7 +958,7 @@ function generateClashConfig(links, userInfo = null) {
     yaml += 'proxies:\n';
 
     const proxyNames = [];
-    const names = new Set(['PROXY', 'AUTO', 'DIRECT', 'REJECT']);
+    const names = new Set(['PROXY', 'AUTO', 'DIRECT', 'REJECT', ...(template?.groups.map(g => g.name) || [])]);
     const seen = new Set();
     for (const link of links) {
         const proxy = parseMihomoProxy(link);
@@ -834,6 +981,8 @@ function generateClashConfig(links, userInfo = null) {
             yaml += '    ' + key + ': ' + scalar + '\n';
         }
     }
+
+    if (template) return yaml + renderClassicTemplate(template, proxyNames);
 
     yaml += '\nproxy-groups:\n';
     yaml += '  - name: PROXY\n';
@@ -1489,21 +1638,35 @@ function generateHomePage(scuValue) {
             </div>
             
             <div class="form-group" style="margin-top: 24px;">
+                <label for="mihomoRules">Mihomo 分流规则</label>
+                <select id="mihomoRules" onchange="updateRulesHint()">
+                    <option value="classic">经典分流 · 分类规则和策略组</option>
+                    <option value="simple">精简分流 · 手选与自动测速</option>
+                </select>
+                <small id="rulesHint"></small>
+            </div>
+            <div class="form-group">
                 <label>客户端选择</label>
                 <button type="button" id="mihomo" class="client-btn native-btn" onclick="generateClientLink('mihomo', 'Mihomo')">复制 Mihomo 原生订阅 · Clash Verge</button>
                 <small>直接生成 YAML，保留传输参数、UDP 和上游流量信息。</small>
                 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-top: 8px;">
                     <button type="button" class="client-btn" onclick="generateClientLink('clash', 'CLASH')">CLASH</button>
-                    <button type="button" data-converter class="client-btn" onclick="generateClientLink('clash', 'STASH')">STASH</button>
-                    <button type="button" data-converter class="client-btn" onclick="generateClientLink('surge', 'SURGE')">SURGE</button>
-                    <button type="button" data-converter class="client-btn" onclick="generateClientLink('sing-box', 'SING-BOX')">SING-BOX</button>
-                    <button type="button" data-converter class="client-btn" onclick="generateClientLink('loon', 'LOON')">LOON</button>
-                    <button type="button" data-converter class="client-btn" onclick="generateClientLink('quanx', 'QUANTUMULT X')" style="font-size: 13px;">QUANTUMULT X</button>
                     <button type="button" class="client-btn" onclick="generateClientLink('v2ray', 'V2RAY')">V2RAY</button>
                     <button type="button" class="client-btn" onclick="generateClientLink('v2ray', 'V2RAYNG')">V2RAYNG</button>
                     <button type="button" class="client-btn" onclick="generateClientLink('v2ray', 'NEKORAY')">NEKORAY</button>
                     <button type="button" class="client-btn" onclick="generateClientLink('v2ray', 'Shadowrocket')" style="font-size: 13px;">Shadowrocket</button>
                 </div>
+                <details id="legacyConverters" style="margin-top: 16px">
+                    <summary style="cursor: pointer; font-size: 14px">其他客户端 · 第三方转换</summary>
+                    <small>仅以下格式会把含凭据的订阅链接提交给外部转换服务。Clash Verge 请使用上面的原生订阅。</small>
+                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-top: 8px;">
+                        <button type="button" class="client-btn" onclick="generateClientLink('clash', 'STASH')">STASH</button>
+                        <button type="button" class="client-btn" onclick="generateClientLink('surge', 'SURGE')">SURGE</button>
+                        <button type="button" class="client-btn" onclick="generateClientLink('sing-box', 'SING-BOX')">SING-BOX</button>
+                        <button type="button" class="client-btn" onclick="generateClientLink('loon', 'LOON')">LOON</button>
+                        <button type="button" class="client-btn" onclick="generateClientLink('quanx', 'QUANTUMULT X')" style="font-size: 13px;">QUANTUMULT X</button>
+                    </div>
+                </details>
                 <div class="result-url" id="clientSubscriptionUrl" style="display: none; margin-top: 12px; padding: 12px; background: rgba(0, 122, 255, 0.1); border-radius: 8px; font-size: 13px; color: #007aff; word-break: break-all;"></div>
             </div>
             
@@ -1603,6 +1766,14 @@ function generateHomePage(scuValue) {
         }
         
         
+        function updateRulesHint() {
+            const classic = document.getElementById('mihomoRules').value === 'classic';
+            document.getElementById('rulesHint').textContent = classic
+                ? '只用固定示例节点获取公共模板，真实节点由本站生成。'
+                : '仅使用内置规则，不访问第三方转换服务。';
+        }
+        updateRulesHint();
+
         function updateModeHint() {
             const hints = {
                 'packet-up': '适合经过 CDN 或反向代理的连接。',
@@ -1631,7 +1802,7 @@ function generateHomePage(scuValue) {
                 el.parentElement.classList.toggle('locked', xhttp);
             }
             if (!xhttp) wsSelection = null;
-            document.querySelectorAll('[data-converter]').forEach(button => button.hidden = xhttp);
+            document.getElementById('legacyConverters').hidden = xhttp;
             updateModeHint();
         }
 
@@ -1785,9 +1956,9 @@ function generateHomePage(scuValue) {
             let displayName = clientName || '';
             
             // 原生订阅使用当前 Worker，避免第三方转换丢失 XHTTP 参数和流量响应头。
-            const native = clientType === 'mihomo' || (clientName === 'CLASH' && (xhttp || originalSub));
+            const native = clientType === 'mihomo' || clientName === 'CLASH';
             if (native) {
-                finalUrl += '&target=mihomo';
+                finalUrl += '&target=mihomo&rules=' + document.getElementById('mihomoRules').value;
                 const result = document.getElementById('clientSubscriptionUrl');
                 result.textContent = finalUrl;
                 result.style.display = 'block';
@@ -1846,14 +2017,9 @@ function generateHomePage(scuValue) {
                 urlElement.textContent = finalUrl;
                 urlElement.style.display = 'block';
                 
-                if (clientType === 'clash') {
-                    if (clientName === 'STASH') {
-                        schemeUrl = 'stash://install?url=' + encodeURIComponent(finalUrl);
-                        displayName = 'STASH';
-                    } else {
-                        schemeUrl = 'clash://install-config?url=' + encodeURIComponent(finalUrl);
-                        displayName = 'CLASH';
-                    }
+                if (clientName === 'STASH') {
+                    schemeUrl = 'stash://install?url=' + encodeURIComponent(finalUrl);
+                    displayName = 'STASH';
                 } else if (clientType === 'surge') {
                     schemeUrl = 'surge:///install-config?url=' + encodeURIComponent(finalUrl);
                     displayName = 'SURGE';
