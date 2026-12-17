@@ -1140,6 +1140,37 @@ function generateHomePage(scuValue) {
             pointer-events: none;
         }
 
+        .service-switch {
+            width: 100%;
+            border: 0;
+            background: transparent;
+            text-align: left;
+            font: inherit;
+            gap: 12px;
+        }
+
+        .service-switch:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+
+        .service-switch[aria-checked="true"] + #serviceHint {
+            color: #b45309;
+        }
+
+        @media (prefers-color-scheme: dark) {
+            .service-switch[aria-checked="true"] + #serviceHint {
+                color: #ffb454;
+            }
+        }
+
+        .client-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+            gap: 10px;
+            margin-top: 8px;
+        }
+
         .client-btn.native-btn {
             width: 100%;
             white-space: normal;
@@ -1638,6 +1669,14 @@ function generateHomePage(scuValue) {
             </div>
             
             <div class="form-group" style="margin-top: 24px;">
+                <button type="button" id="useConverter" class="list-item service-switch" role="switch"
+                        aria-checked="false" aria-describedby="serviceHint" onclick="toggleConverter()">
+                    <span class="list-item-label">使用第三方转换服务</span>
+                    <span class="switch" aria-hidden="true"></span>
+                </button>
+                <small id="serviceHint" aria-live="polite">本地生成：订阅由当前 Worker 生成。</small>
+            </div>
+            <div class="form-group" id="localRules">
                 <label for="mihomoRules">Mihomo 分流规则</label>
                 <select id="mihomoRules" onchange="updateRulesHint()">
                     <option value="classic">经典分流 · 分类规则和策略组</option>
@@ -1648,25 +1687,19 @@ function generateHomePage(scuValue) {
             <div class="form-group">
                 <label>客户端选择</label>
                 <button type="button" id="mihomo" class="client-btn native-btn" onclick="generateClientLink('mihomo', 'Mihomo')">复制 Mihomo 原生订阅 · Clash Verge</button>
-                <small>直接生成 YAML，保留传输参数、UDP 和上游流量信息。</small>
-                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-top: 8px;">
+                <small id="clientHint">直接生成 YAML，保留传输参数、UDP 和上游流量信息。</small>
+                <div class="client-grid">
                     <button type="button" class="client-btn" onclick="generateClientLink('clash', 'CLASH')">CLASH</button>
-                    <button type="button" class="client-btn" onclick="generateClientLink('v2ray', 'V2RAY')">V2RAY</button>
-                    <button type="button" class="client-btn" onclick="generateClientLink('v2ray', 'V2RAYNG')">V2RAYNG</button>
-                    <button type="button" class="client-btn" onclick="generateClientLink('v2ray', 'NEKORAY')">NEKORAY</button>
-                    <button type="button" class="client-btn" onclick="generateClientLink('v2ray', 'Shadowrocket')" style="font-size: 13px;">Shadowrocket</button>
+                    <button type="button" class="client-btn" data-local onclick="generateClientLink('v2ray', 'V2RAY')">V2RAY</button>
+                    <button type="button" class="client-btn" data-local onclick="generateClientLink('v2ray', 'V2RAYNG')">V2RAYNG</button>
+                    <button type="button" class="client-btn" data-local onclick="generateClientLink('v2ray', 'NEKORAY')">NEKORAY</button>
+                    <button type="button" class="client-btn" data-local onclick="generateClientLink('v2ray', 'Shadowrocket')" style="font-size: 13px;">Shadowrocket</button>
+                    <button type="button" class="client-btn" data-external hidden onclick="generateClientLink('clash', 'STASH')">STASH</button>
+                    <button type="button" class="client-btn" data-external hidden onclick="generateClientLink('surge', 'SURGE')">SURGE</button>
+                    <button type="button" class="client-btn" data-external hidden onclick="generateClientLink('sing-box', 'SING-BOX')">SING-BOX</button>
+                    <button type="button" class="client-btn" data-external hidden onclick="generateClientLink('loon', 'LOON')">LOON</button>
+                    <button type="button" class="client-btn" data-external hidden onclick="generateClientLink('quanx', 'QUANTUMULT X')" style="font-size: 13px;">QUANTUMULT X</button>
                 </div>
-                <details id="legacyConverters" style="margin-top: 16px">
-                    <summary style="cursor: pointer; font-size: 14px">其他客户端 · 第三方转换</summary>
-                    <small>仅以下格式会把含凭据的订阅链接提交给外部转换服务。Clash Verge 请使用上面的原生订阅。</small>
-                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-top: 8px;">
-                        <button type="button" class="client-btn" onclick="generateClientLink('clash', 'STASH')">STASH</button>
-                        <button type="button" class="client-btn" onclick="generateClientLink('surge', 'SURGE')">SURGE</button>
-                        <button type="button" class="client-btn" onclick="generateClientLink('sing-box', 'SING-BOX')">SING-BOX</button>
-                        <button type="button" class="client-btn" onclick="generateClientLink('loon', 'LOON')">LOON</button>
-                        <button type="button" class="client-btn" onclick="generateClientLink('quanx', 'QUANTUMULT X')" style="font-size: 13px;">QUANTUMULT X</button>
-                    </div>
-                </details>
                 <div class="result-url" id="clientSubscriptionUrl" style="display: none; margin-top: 12px; padding: 12px; background: rgba(0, 122, 255, 0.1); border-radius: 8px; font-size: 13px; color: #007aff; word-break: break-all;"></div>
             </div>
             
@@ -1766,6 +1799,54 @@ function generateHomePage(scuValue) {
         }
         
         
+        // 订阅转换地址（从服务器注入）
+        const SUB_CONVERTER_URL = ${JSON.stringify(scu).replace(/</g, '\\u003c')};
+        const converterSwitch = document.getElementById('useConverter');
+        let useThirdParty = false;
+
+        function toggleConverter() {
+            if (converterSwitch.disabled) return;
+            useThirdParty = !useThirdParty;
+            syncConverter();
+        }
+
+        function syncConverter() {
+            const xhttp = document.getElementById('transport').value === 'xhttp';
+            // 切换到 XHTTP 后撤销外发选择，切回 WebSocket 也需主动重新开启。
+            if (xhttp) useThirdParty = false;
+            converterSwitch.disabled = xhttp;
+            converterSwitch.setAttribute('aria-checked', String(useThirdParty));
+            converterSwitch.querySelector('.switch').classList.toggle('active', useThirdParty);
+            const hint = document.getElementById('serviceHint');
+            if (useThirdParty) {
+                const provider = new URL(SUB_CONVERTER_URL, window.location.href).host;
+                hint.textContent = '第三方转换：导入或刷新时，' + provider + ' 会收到完整订阅链接，包含 UUID / 密码和已填写的上游订阅地址。';
+            } else {
+                hint.textContent = xhttp ? 'XHTTP 仅支持本地生成，避免旧转换器丢失传输参数。'
+                    : '本地生成：由当前 Worker 生成订阅。旧版 Clash 等客户端可开启第三方转换。';
+            }
+            document.getElementById('localRules').hidden = useThirdParty;
+            document.querySelectorAll('[data-local]').forEach(el => el.hidden = useThirdParty);
+            document.querySelectorAll('[data-external]').forEach(el => el.hidden = !useThirdParty);
+            document.getElementById('mihomo').textContent = useThirdParty
+                ? '复制 Clash 订阅 · 第三方转换' : '复制 Mihomo 原生订阅 · Clash Verge';
+            document.getElementById('clientHint').textContent = useThirdParty
+                ? '使用转换服务的规则和分组。切回本地生成可获取 V2Ray 原始订阅。'
+                : '直接生成 YAML，保留传输参数、UDP 和上游流量信息。';
+            invalidateLink();
+        }
+
+        // 外层转换链接只封装一次原始订阅，保留上游地址和传输路径里的查询参数。
+        function buildConverterLink(subscriptionUrl, target) {
+            const converter = new URL(SUB_CONVERTER_URL, window.location.href);
+            const options = {
+                target, url: subscriptionUrl, insert: false, emoji: true, list: false,
+                xudp: false, udp: false, tfo: false, expand: true, scv: false, fdn: false, new_name: true
+            };
+            for (const [key, value] of Object.entries(options)) converter.searchParams.set(key, value);
+            return converter.href;
+        }
+
         function updateRulesHint() {
             const classic = document.getElementById('mihomoRules').value === 'classic';
             document.getElementById('rulesHint').textContent = classic
@@ -1802,20 +1883,19 @@ function generateHomePage(scuValue) {
                 el.parentElement.classList.toggle('locked', xhttp);
             }
             if (!xhttp) wsSelection = null;
-            document.getElementById('legacyConverters').hidden = xhttp;
+            syncConverter();
             updateModeHint();
         }
 
         syncTransport();
         // 参数修改后隐藏旧链接，避免把上一套协议的订阅误导入客户端。
         function invalidateLink() {
-            document.getElementById('clientSubscriptionUrl').style.display = 'none';
+            const result = document.getElementById('clientSubscriptionUrl');
+            result.textContent = '';
+            result.style.display = 'none';
         }
         document.querySelector('.card').addEventListener('input', invalidateLink);
 
-        // 订阅转换地址（从服务器注入）
-        const SUB_CONVERTER_URL = "${scu}";
-        
         function tryOpenApp(schemeUrl, fallbackCallback, timeout) {
             timeout = timeout || 2500;
             let appOpened = false;
@@ -1955,97 +2035,59 @@ function generateHomePage(scuValue) {
             let schemeUrl = '';
             let displayName = clientName || '';
             
+            const copyOnly = clientType === 'mihomo';
+            const clash = copyOnly || clientName === 'CLASH';
             // 原生订阅使用当前 Worker，避免第三方转换丢失 XHTTP 参数和流量响应头。
-            const native = clientType === 'mihomo' || clientName === 'CLASH';
-            if (native) {
+            if (useThirdParty) {
+                if (xhttp || clientType === 'v2ray') {
+                    alert('此格式请使用本地生成');
+                    return;
+                }
+                finalUrl = buildConverterLink(subscriptionUrl, copyOnly ? 'clash' : clientType);
+            } else if (clash) {
                 finalUrl += '&target=mihomo&rules=' + document.getElementById('mihomoRules').value;
-                const result = document.getElementById('clientSubscriptionUrl');
-                result.textContent = finalUrl;
-                result.style.display = 'block';
-                if (clientType === 'mihomo') {
-                    navigator.clipboard?.writeText(finalUrl).then(() => {
-                        alert('Mihomo 原生订阅链接已复制');
-                    }).catch(() => alert('请手动复制下方订阅链接'));
-                } else {
-                    tryOpenApp('clash://install-config?url=' + encodeURIComponent(finalUrl), () => {
-                        navigator.clipboard?.writeText(finalUrl).catch(() => {});
-                    });
-                }
+            } else if (clientType !== 'v2ray') {
+                alert('此客户端需要先开启第三方转换服务');
                 return;
             }
-            if (xhttp && clientType !== 'v2ray') {
-                alert('请选择 Mihomo 或 V2Ray 原生订阅');
-                return;
+
+            const result = document.getElementById('clientSubscriptionUrl');
+            result.textContent = finalUrl;
+            result.style.display = 'block';
+            if (copyOnly) {
+                displayName = useThirdParty ? 'Clash 第三方' : 'Mihomo 原生';
+            } else if (clientName === 'CLASH') {
+                schemeUrl = 'clash://install-config?url=';
+            } else if (clientName === 'STASH') {
+                schemeUrl = 'stash://install?url=';
+            } else if (clientName === 'Shadowrocket') {
+                schemeUrl = 'shadowrocket://add/';
+            } else if (clientName === 'V2RAYNG') {
+                schemeUrl = 'v2rayng://install?url=';
+            } else if (clientName === 'NEKORAY') {
+                schemeUrl = 'nekoray://install-config?url=';
+            } else if (clientType === 'surge') {
+                schemeUrl = 'surge:///install-config?url=';
+            } else if (clientType === 'sing-box') {
+                schemeUrl = 'sing-box://install-config?url=';
+            } else if (clientType === 'loon') {
+                schemeUrl = 'loon://install?url=';
+            } else if (clientType === 'quanx') {
+                schemeUrl = 'quantumult-x://install-config?url=';
             }
-            if (clientType === 'v2ray') {
-                finalUrl = subscriptionUrl;
-                const urlElement = document.getElementById('clientSubscriptionUrl');
-                urlElement.textContent = finalUrl;
-                urlElement.style.display = 'block';
-                
-                if (clientName === 'V2RAY') {
-                    navigator.clipboard.writeText(finalUrl).then(() => {
-                        alert(displayName + ' 订阅链接已复制');
-                    });
-                } else if (clientName === 'Shadowrocket') {
-                    schemeUrl = 'shadowrocket://add/' + encodeURIComponent(finalUrl);
-                    tryOpenApp(schemeUrl, () => {
-                        navigator.clipboard.writeText(finalUrl).then(() => {
-                            alert(displayName + ' 订阅链接已复制');
-                        });
-                    });
-                } else if (clientName === 'V2RAYNG') {
-                    schemeUrl = 'v2rayng://install?url=' + encodeURIComponent(finalUrl);
-                    tryOpenApp(schemeUrl, () => {
-                        navigator.clipboard.writeText(finalUrl).then(() => {
-                            alert(displayName + ' 订阅链接已复制');
-                        });
-                    });
-                } else if (clientName === 'NEKORAY') {
-                    schemeUrl = 'nekoray://install-config?url=' + encodeURIComponent(finalUrl);
-                    tryOpenApp(schemeUrl, () => {
-                        navigator.clipboard.writeText(finalUrl).then(() => {
-                            alert(displayName + ' 订阅链接已复制');
-                        });
-                    });
-                }
-            } else {
-                const encodedUrl = encodeURIComponent(subscriptionUrl);
-                finalUrl = SUB_CONVERTER_URL + '?target=' + clientType + '&url=' + encodedUrl + '&insert=false&emoji=true&list=false&xudp=false&udp=false&tfo=false&expand=true&scv=false&fdn=false&new_name=true';
-                
-                const urlElement = document.getElementById('clientSubscriptionUrl');
-                urlElement.textContent = finalUrl;
-                urlElement.style.display = 'block';
-                
-                if (clientName === 'STASH') {
-                    schemeUrl = 'stash://install?url=' + encodeURIComponent(finalUrl);
-                    displayName = 'STASH';
-                } else if (clientType === 'surge') {
-                    schemeUrl = 'surge:///install-config?url=' + encodeURIComponent(finalUrl);
-                    displayName = 'SURGE';
-                } else if (clientType === 'sing-box') {
-                    schemeUrl = 'sing-box://install-config?url=' + encodeURIComponent(finalUrl);
-                    displayName = 'SING-BOX';
-                } else if (clientType === 'loon') {
-                    schemeUrl = 'loon://install?url=' + encodeURIComponent(finalUrl);
-                    displayName = 'LOON';
-                } else if (clientType === 'quanx') {
-                    schemeUrl = 'quantumult-x://install-config?url=' + encodeURIComponent(finalUrl);
-                    displayName = 'QUANTUMULT X';
-                }
-                
-                if (schemeUrl) {
-                    tryOpenApp(schemeUrl, () => {
-                        navigator.clipboard.writeText(finalUrl).then(() => {
-                            alert(displayName + ' 订阅链接已复制');
-                        });
-                    });
-                } else {
-                    navigator.clipboard.writeText(finalUrl).then(() => {
-                        alert(displayName + ' 订阅链接已复制');
-                    });
+
+            async function copyLink() {
+                // 客户端未唤起时，若已切换服务或修改参数，不再复制上一次的链接。
+                if (result.textContent !== finalUrl) return;
+                try {
+                    await navigator.clipboard.writeText(finalUrl);
+                    alert(displayName + ' 订阅链接已复制');
+                } catch {
+                    alert('请手动复制下方订阅链接');
                 }
             }
+            if (schemeUrl) tryOpenApp(schemeUrl + encodeURIComponent(finalUrl), copyLink);
+            else copyLink();
         }
     </script>
 </body>
