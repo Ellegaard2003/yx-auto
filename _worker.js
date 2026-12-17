@@ -5,9 +5,6 @@
 // 默认配置
 let customPreferredIPs = [];
 let customPreferredDomains = [];
-let epd = true;  // 启用优选域名
-let epi = true;  // 启用优选IP
-let egi = true;  // 启用GitHub优选
 let ev = true;   // 启用VLESS协议
 let et = false;  // 启用Trojan协议
 let vm = false;  // 启用VMess协议
@@ -216,58 +213,76 @@ async function 请求优选API(urls, 默认端口 = '443', 超时时间 = 3000) 
     return Array.from(results);
 }
 
+// 3X-UI 的流量计数是字节，客户端订阅头的到期时间是 Unix 秒。缺少额度不能当成不限量。
+function normalizeUserInfo({ uploadByte, downloadByte, totalByte, expire }) {
+    const bytes = [uploadByte, downloadByte, totalByte];
+    if (!bytes.every(n => /^\d+$/.test(String(n)) && Number.isSafeInteger(Number(n)))) return null;
+    const [upload, download, total] = bytes.map(Number);
+    const time = Number(expire);
+    const seconds = time >= 1e12 ? Math.floor(time / 1000) : time;
+    return { upload, download, total, expire: Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 8640000000000 ? seconds : 0 };
+}
+
 // 从原始订阅链接获取流量信息
 async function fetchSubscriptionUserInfo(originalSubUrl) {
-    if (!originalSubUrl) {
-        console.log('[UserInfo] 未提供原始订阅链接');
-        return null;
-    }
-
+    if (!originalSubUrl) return null;
     try {
-        console.log('[UserInfo] 正在获取:', originalSubUrl);
+        // 请求原始订阅，先取标准响应头，不下载或转存上游节点列表。
+        if (!['http:', 'https:'].includes(new URL(originalSubUrl).protocol)) return null;
         const response = await fetch(originalSubUrl, {
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-            }
+            headers: { 'Accept': 'text/plain, */*', 'User-Agent': 'mihomo' },
+            signal: AbortSignal.timeout(5000),
+            cache: 'no-store'
         });
-
         if (!response.ok) {
-            console.log('[UserInfo] 请求失败:', response.status);
+            console.warn('[UserInfo] 请求失败:', response.status);
             return null;
         }
+        const header = response.headers.get('subscription-userinfo') || '';
+        const fields = {};
+        for (const part of header.split(/[;,]/)) {
+            const match = part.trim().match(/^(upload|download|total|expire)\s*=\s*(-?\d+)$/i);
+            if (match) fields[match[1].toLowerCase()] = match[2];
+        }
+        const info = normalizeUserInfo({
+            uploadByte: fields.upload, downloadByte: fields.download, totalByte: fields.total, expire: fields.expire
+        });
+        if (info) {
+            response.body?.cancel().catch(() => {});
+            return info;
+        }
 
+        // 兼容新版 3X-UI 的 ?format=info 和网页内嵌 JSON，不执行上游页面脚本。
         const html = await response.text();
-        console.log('[UserInfo] HTML长度:', html.length);
-
-        // 解析HTML中的data属性
-        const templateMatch = html.match(/<template[^>]*id="subscription-data"[^>]*>/);
-        if (!templateMatch) {
-            console.log('[UserInfo] 未找到subscription-data模板');
-            return null;
+        const embedded = html.match(/window\.__SUB_PAGE_DATA__\s*=\s*(\{[\s\S]*?\})\s*;?\s*<\/script>/i);
+        if (embedded || html.trimStart().startsWith('{')) {
+            const data = JSON.parse(embedded ? embedded[1] : html);
+            return normalizeUserInfo(data.obj ?? data);
         }
-
-        const templateTag = templateMatch[0];
-        console.log('[UserInfo] 找到模板标签');
+        // 解析HTML中的data属性
+        const templateTag = html.match(/<template\b[^>]*\bid\s*=\s*["']subscription-data["'][^>]*>/i)?.[0];
+        if (!templateTag) return null;
 
         // 提取各个data属性
-        const uploadMatch = templateTag.match(/data-uploadbyte="(\d+)"/);
-        const downloadMatch = templateTag.match(/data-downloadbyte="(\d+)"/);
-        const totalMatch = templateTag.match(/data-totalbyte="(\d+)"/);
-        const expireMatch = templateTag.match(/data-expire="(\d+)"/);
-
-        const userInfo = {
-            upload: uploadMatch ? parseInt(uploadMatch[1]) : 0,
-            download: downloadMatch ? parseInt(downloadMatch[1]) : 0,
-            total: totalMatch ? parseInt(totalMatch[1]) : 0,
-            expire: expireMatch ? parseInt(expireMatch[1]) : 0
-        };
-
-        console.log('[UserInfo] 解析成功:', JSON.stringify(userInfo));
-        return userInfo;
-    } catch (error) {
-        console.error('[UserInfo] 获取失败:', error.message);
+        const attrs = {};
+        for (const [, key, value] of templateTag.matchAll(/data-(uploadbyte|downloadbyte|totalbyte|expire)\s*=\s*["'](-?\d+)["']/gi)) {
+            attrs[key.toLowerCase()] = value;
+        }
+        return normalizeUserInfo({
+            uploadByte: attrs.uploadbyte, downloadByte: attrs.downloadbyte, totalByte: attrs.totalbyte, expire: attrs.expire
+        });
+    } catch {
+        // 流量接口不可用时，仍返回可用节点；日志不记录带令牌的原始订阅地址。
+        console.warn('[UserInfo] 无法获取上游流量');
         return null;
     }
+}
+
+// 用于不读取订阅头的客户端；额度用完后显示 0，total=0 则表示不限量。
+function remainingTraffic({ upload, download, total }) {
+    if (!total) return '不限量';
+    const bytes = Math.max(0, total - upload - download);
+    return bytes >= 2 ** 30 ? (bytes / 2 ** 30).toFixed(2) + ' GiB' : (bytes / 2 ** 20).toFixed(2) + ' MiB';
 }
 
 // 从GitHub获取优选IP（保留原有功能，同时支持优选API）
@@ -279,7 +294,7 @@ async function fetchAndParseNewIPs(piu) {
         const text = await response.text();
         const results = [];
         const lines = text.trim().replace(/\r/g, "").split('\n');
-        const regex = /^([^:]+):(\d+)#(.*)$/;
+        const regex = /^(\[[\da-f:.]+\]|[^:]+):(\d+)#(.*)$/i;
 
         for (const line of lines) {
             const trimmedLine = line.trim();
@@ -287,7 +302,7 @@ async function fetchAndParseNewIPs(piu) {
             const match = trimmedLine.match(regex);
             if (match) {
                 results.push({
-                    ip: match[1],
+                    ip: match[1].replace(/^\[|\]$/g, ''),
                     port: parseInt(match[2], 10),
                     name: match[3].trim() || match[1]
                 });
@@ -299,74 +314,39 @@ async function fetchAndParseNewIPs(piu) {
     }
 }
 
+const XHTTP_MODES = ['packet-up', 'auto', 'stream-up', 'stream-one'];
+const HTTP_PORTS = new Set([80, 8080, 8880, 2052, 2082, 2086, 2095]);
+
 // 生成VLESS链接
-function generateLinksFromSource(list, user, workerDomain, disableNonTLS = false, customPath = '/', forcePort = null, echConfig = null) {
-    const CF_HTTP_PORTS = [80, 8080, 8880, 2052, 2082, 2086, 2095];
-    const CF_HTTPS_PORTS = [443, 2053, 2083, 2087, 2096, 8443];
-    const defaultHttpsPorts = [443];
-    const defaultHttpPorts = disableNonTLS ? [] : [80];
+function generateLinksFromSource(list, user, workerDomain, disableNonTLS, customPath, forcePort, echConfig, transport) {
     const links = [];
-    const wsPath = customPath || '/';
-    const proto = 'vless';
-
-    list.forEach(item => {
-        let nodeNameBase = item.isp ? item.isp.replace(/\s/g, '_') : (item.name || item.domain || item.ip);
-        if (item.colo && item.colo.trim()) {
-            nodeNameBase = `${nodeNameBase}-${item.colo.trim()}`;
-        }
-        const safeIP = item.ip.includes(':') ? `[${item.ip}]` : item.ip;
-
-        let portsToGenerate = [];
-
-        if (item.port) {
-            const port = item.port;
-            if (CF_HTTPS_PORTS.includes(port)) {
-                portsToGenerate.push({ port: port, tls: true });
-            } else if (CF_HTTP_PORTS.includes(port)) {
-                portsToGenerate.push({ port: port, tls: false });
-            } else {
-                portsToGenerate.push({ port: port, tls: true });
-            }
-        } else {
-            defaultHttpsPorts.forEach(port => {
-                portsToGenerate.push({ port: port, tls: true });
+    const isXHTTP = transport.network === 'xhttp';
+    for (const item of list) {
+        let name = (item.isp || item.name || item.domain || item.ip).replace(/\s/g, '_');
+        if (item.colo?.trim()) name += '-' + item.colo.trim();
+        const address = item.ip.includes(':') ? '[' + item.ip + ']' : item.ip;
+        // 强制端口只生成一次，并按最终端口判断 TLS，避免同一 8443 节点混入明文链接。
+        const ports = forcePort ? [forcePort] : item.port ? [item.port] : [443, 80];
+        for (const port of ports) {
+            const tls = !HTTP_PORTS.has(port);
+            if (!tls && disableNonTLS) continue;
+            const params = new URLSearchParams({
+                encryption: 'none', security: tls ? 'tls' : 'none',
+                type: transport.network, host: workerDomain, path: customPath
             });
-            defaultHttpPorts.forEach(port => {
-                portsToGenerate.push({ port: port, tls: false });
-            });
-        }
-
-        portsToGenerate.forEach(({ port, tls }) => {
-            const actualPort = forcePort ? parseInt(forcePort) : port;
             if (tls) {
-                const wsNodeName = `${nodeNameBase}-${actualPort}-WS-TLS`;
-                const wsParams = new URLSearchParams({
-                    encryption: 'none',
-                    security: 'tls',
-                    sni: workerDomain,
-                    fp: 'chrome',
-                    type: 'ws',
-                    host: workerDomain,
-                    path: wsPath
-                });
+                params.set('sni', workerDomain);
+                params.set('fp', 'chrome');
                 if (echConfig) {
-                    wsParams.set('alpn', 'h3,h2,http/1.1');
-                    wsParams.set('ech', echConfig);
+                    params.set('alpn', 'h3,h2,http/1.1');
+                    params.set('ech', echConfig);
                 }
-                links.push(`${proto}://${user}@${safeIP}:${actualPort}?${wsParams.toString()}#${encodeURIComponent(wsNodeName)}`);
-            } else {
-                const wsNodeName = `${nodeNameBase}-${actualPort}-WS`;
-                const wsParams = new URLSearchParams({
-                    encryption: 'none',
-                    security: 'none',
-                    type: 'ws',
-                    host: workerDomain,
-                    path: wsPath
-                });
-                links.push(`${proto}://${user}@${safeIP}:${actualPort}?${wsParams.toString()}#${encodeURIComponent(wsNodeName)}`);
             }
-        });
-    });
+            if (isXHTTP) params.set('mode', transport.mode);
+            const remark = name + '-' + port + (isXHTTP ? '-XHTTP' : '-WS') + (tls ? '-TLS' : '');
+            links.push('vless://' + user + '@' + address + ':' + port + '?' + params + '#' + encodeURIComponent(remark));
+        }
+    }
     return links;
 }
 
@@ -513,67 +493,70 @@ function generateVMessLinksFromSource(list, user, workerDomain, disableNonTLS = 
     return links;
 }
 
-// 从GitHub IP生成链接（VLESS）
-function generateLinksFromNewIPs(list, user, workerDomain, customPath = '/', forcePort = null, echConfig = null) {
-    const CF_HTTP_PORTS = [80, 8080, 8880, 2052, 2082, 2086, 2095];
-    const CF_HTTPS_PORTS = [443, 2053, 2083, 2087, 2096, 8443];
-    const links = [];
-    const wsPath = customPath || '/';
-    const proto = 'vless';
-    const echSuffix = echConfig ? `&alpn=h3%2Ch2%2Chttp%2F1.1&ech=${encodeURIComponent(echConfig)}` : '';
-
-    list.forEach(item => {
-        const nodeName = item.name.replace(/\s/g, '_');
-        const port = forcePort ? parseInt(forcePort) : item.port;
-
-        if (CF_HTTPS_PORTS.includes(port) || (forcePort && port !== 80)) {
-            const wsNodeName = `${nodeName}-${port}-WS-TLS`;
-            const link = `${proto}://${user}@${item.ip}:${port}?encryption=none&security=tls&sni=${workerDomain}&fp=chrome&type=ws&host=${workerDomain}&path=${wsPath}${echSuffix}#${encodeURIComponent(wsNodeName)}`;
-            links.push(link);
-        } else if (CF_HTTP_PORTS.includes(port)) {
-            const wsNodeName = `${nodeName}-${port}-WS`;
-            const link = `${proto}://${user}@${item.ip}:${port}?encryption=none&security=none&type=ws&host=${workerDomain}&path=${wsPath}#${encodeURIComponent(wsNodeName)}`;
-            links.push(link);
-        } else {
-            const wsNodeName = `${nodeName}-${port}-WS-TLS`;
-            const link = `${proto}://${user}@${item.ip}:${port}?encryption=none&security=tls&sni=${workerDomain}&fp=chrome&type=ws&host=${workerDomain}&path=${wsPath}${echSuffix}#${encodeURIComponent(wsNodeName)}`;
-            links.push(link);
-        }
-    });
-    return links;
-}
-
 // 生成订阅内容
 async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4Enabled, ipv6Enabled, operators, evEnabled, etEnabled, vmEnabled, disableNonTLS, customPath, forcePort = null, echConfig = null) {
     const url = new URL(request.url);
     const finalLinks = [];
     const workerDomain = url.hostname;  // workerDomain始终是请求的hostname
-    const nodeDomain = customDomain || url.hostname;  // 用户输入的域名用于生成节点时的host/sni
-    const target = url.searchParams.get('target') || 'base64';
-    const wsPath = customPath || '/';
+    const nodeDomain = customDomain || workerDomain;  // 用户输入的域名用于生成节点时的host/sni
+    const target = (url.searchParams.get('target') || 'base64').toLowerCase();
+    const transportPath = customPath || '/';
+    // 各订阅的来源和传输选项独立，避免 Worker 并发取源时互相覆盖。
+    const epd = url.searchParams.get('epd') !== 'no';  // 启用优选域名
+    const epi = url.searchParams.get('epi') !== 'no';  // 启用优选IP
+    const egi = url.searchParams.get('egi') !== 'no';  // 启用GitHub优选
+    const transport = {
+        network: (url.searchParams.get('transport') || 'ws').toLowerCase(),
+        mode: url.searchParams.get('mode') || url.searchParams.get('xhttpMode') || 'packet-up'
+    };
+    if (!['ws', 'xhttp'].includes(transport.network)) {
+        return new Response('传输协议仅支持 ws 或 xhttp', { status: 400 });
+    }
+    if (transport.network === 'xhttp') {
+        if (!XHTTP_MODES.includes(transport.mode)) {
+            return new Response('不支持的 XHTTP 模式', { status: 400 });
+        }
+        if (!evEnabled || etEnabled || vmEnabled) {
+            return new Response('XHTTP 请仅选择 VLESS 协议', { status: 400 });
+        }
+        if (!['base64', 'v2ray', 'mihomo', 'clash', 'clashr'].includes(target)) {
+            return new Response('XHTTP 请使用 Mihomo 或 V2Ray 订阅', { status: 400 });
+        }
+        if (forcePort && HTTP_PORTS.has(forcePort)) {
+            return new Response('XHTTP 需要 HTTPS 端口，例如 443 或 8443', { status: 400 });
+        }
+        disableNonTLS = true;
+    }
 
     // 获取原始订阅链接（如果提供）
     const originalSubUrl = url.searchParams.get('originalSub');
-    console.log('[Sub] originalSub参数:', originalSubUrl);
     let userInfo = null;
     if (originalSubUrl) {
         userInfo = await fetchSubscriptionUserInfo(originalSubUrl);
-        console.log('[Sub] userInfo结果:', userInfo ? JSON.stringify(userInfo) : 'null');
+    }
+
+    // 确保至少有一个协议被启用
+    const hasProtocol = evEnabled || etEnabled || vmEnabled;
+    const useVL = hasProtocol ? evEnabled : true;  // 如果没有选择任何协议，默认使用VLESS
+
+    function addVlessNodes(list) {
+        if (useVL) {
+            finalLinks.push(...generateLinksFromSource(list, user, nodeDomain, disableNonTLS, transportPath, forcePort, echConfig, transport));
+        }
+    }
+
+    // 从GitHub IP生成链接（VLESS）
+    function addPreferredNodes(list) {
+        addVlessNodes(list.filter(item => isIPOperatorEnabled(item) && (item.ip.includes(':') ? ipv6Enabled : ipv4Enabled)));
     }
 
     async function addNodesFromList(list) {
-        // 确保至少有一个协议被启用
-        const hasProtocol = evEnabled || etEnabled || vmEnabled;
-        const useVL = hasProtocol ? evEnabled : true;  // 如果没有选择任何协议，默认使用VLESS
-
-        if (useVL) {
-            finalLinks.push(...generateLinksFromSource(list, user, nodeDomain, disableNonTLS, wsPath, forcePort, echConfig));
-        }
+        addVlessNodes(list);
         if (etEnabled) {
-            finalLinks.push(...await generateTrojanLinksFromSource(list, user, nodeDomain, disableNonTLS, wsPath, forcePort, echConfig));
+            finalLinks.push(...await generateTrojanLinksFromSource(list, user, nodeDomain, disableNonTLS, transportPath, forcePort, echConfig));
         }
         if (vmEnabled) {
-            finalLinks.push(...generateVMessLinksFromSource(list, user, nodeDomain, disableNonTLS, wsPath, forcePort, echConfig));
+            finalLinks.push(...generateVMessLinksFromSource(list, user, nodeDomain, disableNonTLS, transportPath, forcePort, echConfig));
         }
     }
 
@@ -586,7 +569,7 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
     }
 
     // 原生地址
-    const nativeList = [{ ip: workerDomain, isp: '原生地址' }];
+    const nativeList = [{ ip: nodeDomain, isp: '原生地址' }];
     await addNodesFromList(nativeList);
 
     // 优选域名
@@ -634,14 +617,7 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
                         return null;
                     }).filter(item => item !== null);
 
-                    if (IP列表.length > 0) {
-                        const hasProtocol = evEnabled || etEnabled || vmEnabled;
-                        const useVL = hasProtocol ? evEnabled : true;
-
-                        if (useVL) {
-                            finalLinks.push(...generateLinksFromNewIPs(IP列表.filter(isIPOperatorEnabled), user, nodeDomain, wsPath, forcePort, echConfig));
-                        }
-                    }
+                    addPreferredNodes(IP列表);
                 }
             } else if (piu && piu.includes('\n')) {
                 // 支持多行文本，包含混合格式（优选API URL + IP列表）
@@ -683,26 +659,12 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
                         return null;
                     }).filter(item => item !== null);
 
-                    if (IP列表.length > 0) {
-                        const hasProtocol = evEnabled || etEnabled || vmEnabled;
-                        const useVL = hasProtocol ? evEnabled : true;
-
-                        if (useVL) {
-                            finalLinks.push(...generateLinksFromNewIPs(IP列表.filter(isIPOperatorEnabled), user, nodeDomain, wsPath, forcePort, echConfig));
-                        }
-                    }
+                    addPreferredNodes(IP列表);
                 }
             } else {
                 // 原有的GitHub优选逻辑（单URL）
                 const newIPList = await fetchAndParseNewIPs(piu);
-                if (newIPList.length > 0) {
-                    const hasProtocol = evEnabled || etEnabled || vmEnabled;
-                    const useVL = hasProtocol ? evEnabled : true;
-
-                    if (useVL) {
-                        finalLinks.push(...generateLinksFromNewIPs(newIPList.filter(isIPOperatorEnabled), user, nodeDomain, wsPath, forcePort, echConfig));
-                    }
-                }
+                addPreferredNodes(newIPList);
             }
         } catch (error) {
             console.error('获取优选IP失败:', error);
@@ -716,7 +678,7 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
     }
 
     // 如果有流量信息，在第一个节点备注中添加流量信息
-    if (userInfo && finalLinks.length > 0) {
+    if (userInfo && finalLinks.length > 0 && !['mihomo', 'clash', 'clashr'].includes(target)) {
         const firstLink = finalLinks[0];
         const linkParts = firstLink.split('#');
         if (linkParts.length === 2) {
@@ -724,8 +686,8 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
             const uploadMB = (userInfo.upload / 1024 / 1024).toFixed(2);
             const downloadMB = (userInfo.download / 1024 / 1024).toFixed(2);
             const totalGB = userInfo.total > 0 ? (userInfo.total / 1024 / 1024 / 1024).toFixed(2) + 'GB' : '∞';
-            const expireInfo = userInfo.expire > 0 ? new Date(userInfo.expire).toLocaleDateString('zh-CN') : '无期限';
-            const trafficInfo = `[↑${uploadMB}MB ↓${downloadMB}MB 总${totalGB} 到期${expireInfo}]`;
+            const expireInfo = userInfo.expire > 0 ? new Date(userInfo.expire * 1000).toLocaleDateString('zh-CN') : '无期限';
+            const trafficInfo = `[↑${uploadMB}MB ↓${downloadMB}MB 总${totalGB} 剩余${remainingTraffic(userInfo)} 到期${expireInfo}]`;
             finalLinks[0] = `${linkParts[0]}#${encodeURIComponent(trafficInfo + ' ' + originalRemark)}`;
             console.log('[Sub] 已在第一个节点添加流量信息');
         }
@@ -734,7 +696,8 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
     let subscriptionContent;
     let contentType = 'text/plain; charset=utf-8';
 
-    switch (target.toLowerCase()) {
+    switch (target) {
+        case 'mihomo':
         case 'clash':
         case 'clashr':
             subscriptionContent = generateClashConfig(finalLinks, userInfo);
@@ -770,12 +733,56 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
             userInfoParts.push(`expire=${userInfo.expire}`);
         }
         headers['subscription-userinfo'] = userInfoParts.join('; ');
-        console.log('[Sub] 已添加subscription-userinfo响应头:', headers['subscription-userinfo']);
+        headers['Access-Control-Expose-Headers'] = 'Subscription-Userinfo';
     } else {
         console.log('[Sub] userInfo为空，未添加subscription-userinfo响应头');
     }
 
     return new Response(subscriptionContent, { headers });
+}
+
+// 将分享链接还原成 Mihomo 节点。URLSearchParams 只解码一次，保留路径中的查询串和字面量 %。
+function parseMihomoProxy(link) {
+    let proxy, path, host, mode, ech;
+    if (link.startsWith('vmess://')) {
+        const bytes = Uint8Array.from(atob(link.slice(8)), c => c.charCodeAt(0));
+        const vmess = JSON.parse(new TextDecoder().decode(bytes));
+        proxy = {
+            name: vmess.ps, type: 'vmess', server: vmess.add, port: Number(vmess.port),
+            uuid: vmess.id, alterId: Number(vmess.aid), cipher: vmess.scy,
+            network: 'ws', tls: vmess.tls === 'tls'
+        };
+        path = vmess.path;
+        host = vmess.host;
+    } else {
+        const uri = new URL(link);
+        const params = uri.searchParams;
+        const type = uri.protocol.slice(0, -1);
+        proxy = {
+            name: decodeURIComponent(uri.hash.slice(1)), type, server: uri.hostname, port: Number(uri.port),
+            [type === 'trojan' ? 'password' : 'uuid']: decodeURIComponent(uri.username),
+            network: params.get('type'), tls: params.get('security') === 'tls'
+        };
+        path = params.get('path') || '/';
+        host = params.get('host');
+        mode = params.get('mode');
+        ech = params.get('ech');
+    }
+    // 订阅链接用方括号包住 IPv6；Clash 的 server 和 port 各自单独填写。
+    proxy.server = proxy.server.replace(/^\[|\]$/g, '');
+    proxy.udp = true;
+    if (proxy.tls) {
+        proxy[proxy.type === 'trojan' ? 'sni' : 'servername'] = host;
+        proxy['client-fingerprint'] = 'chrome';
+        proxy['skip-cert-verify'] = false;
+        if (ech) proxy['ech-opts'] = { enable: true, 'query-server-name': ech.split('+')[0] };
+    }
+    if (proxy.network === 'xhttp') {
+        proxy['xhttp-opts'] = { host, path, mode };
+    } else {
+        proxy['ws-opts'] = { path, headers: { Host: host } };
+    }
+    return proxy;
 }
 
 // 生成Clash配置（简化版，返回YAML格式）
@@ -788,8 +795,9 @@ function generateClashConfig(links, userInfo = null) {
         yaml += `# Upload: ${userInfo.upload} bytes\n`;
         yaml += `# Download: ${userInfo.download} bytes\n`;
         yaml += `# Total: ${userInfo.total} bytes\n`;
+        yaml += `# 剩余流量: ${remainingTraffic(userInfo)}\n`;
         if (userInfo.expire > 0) {
-            const expireDate = new Date(userInfo.expire).toISOString();
+            const expireDate = new Date(userInfo.expire * 1000).toISOString();
             yaml += `# Expire: ${expireDate}\n`;
         }
         yaml += '\n';
@@ -803,46 +811,40 @@ function generateClashConfig(links, userInfo = null) {
     yaml += 'proxies:\n';
 
     const proxyNames = [];
-    links.forEach((link, index) => {
-        const name = decodeURIComponent(link.split('#')[1] || `节点${index + 1}`);
-        proxyNames.push(name);
-        // 订阅链接用方括号包住 IPv6；Clash 的 server 和 port 各自单独填写。
-        const endpoint = link.match(/@(\[[\da-f:.]+\]|[^:]+):(\d+)/i);
-        const server = endpoint?.[1].replace(/^\[|\]$/g, '') || '';
-        const port = endpoint?.[2] || '443';
-        const uuid = link.match(/vless:\/\/([^@]+)@/)?.[1] || '';
-        const tls = link.includes('security=tls');
-        const path = link.match(/path=([^&#]+)/)?.[1] || '/';
-        const host = link.match(/host=([^&#]+)/)?.[1] || '';
-        const sni = link.match(/sni=([^&#]+)/)?.[1] || '';
-        const echParam = link.match(/[?&]ech=([^&#]+)/)?.[1];
-        const echDomain = echParam ? decodeURIComponent(echParam).split('+')[0] : '';
+    const names = new Set(['PROXY', 'AUTO', 'DIRECT', 'REJECT']);
+    const seen = new Set();
+    for (const link of links) {
+        const proxy = parseMihomoProxy(link);
+        // 多个来源可能推荐同一地址；不同地址同名时保留两者，并同步策略组引用。
+        const key = JSON.stringify([proxy.type, proxy.server, proxy.port, proxy.network, proxy.tls]);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const base = proxy.name || '节点';
+        let suffix = 1;
+        while (names.has(proxy.name)) proxy.name = base + ' (' + (++suffix) + ')';
+        names.add(proxy.name);
+        proxyNames.push(proxy.name);
 
-        yaml += `  - name: ${name}\n`;
-        yaml += `    type: vless\n`;
-        yaml += `    server: ${server}\n`;
-        yaml += `    port: ${port}\n`;
-        yaml += `    uuid: ${uuid}\n`;
-        yaml += `    tls: ${tls}\n`;
-        yaml += `    network: ws\n`;
-        yaml += `    ws-opts:\n`;
-        yaml += `      path: ${path}\n`;
-        yaml += `      headers:\n`;
-        yaml += `        Host: ${host}\n`;
-        if (sni) {
-            yaml += `    servername: ${sni}\n`;
+        // 动态字符串按 JSON 双引号规则输出，防止备注、路径或密码被 YAML 解释成结构。
+        yaml += '  - name: ' + JSON.stringify(proxy.name) + '\n';
+        for (const [key, value] of Object.entries(proxy)) {
+            if (key === 'name') continue;
+            const scalar = key === 'server' && /^[a-f0-9:]+$/i.test(value) && value.includes(':')
+                ? value : JSON.stringify(value);
+            yaml += '    ' + key + ': ' + scalar + '\n';
         }
-        if (echDomain) {
-            yaml += `    ech-opts:\n`;
-            yaml += `      enable: true\n`;
-            yaml += `      query-server-name: ${echDomain}\n`;
-        }
-    });
+    }
 
     yaml += '\nproxy-groups:\n';
     yaml += '  - name: PROXY\n';
     yaml += '    type: select\n';
-    yaml += `    proxies: [${proxyNames.map(n => `'${n}'`).join(', ')}]\n`;
+    yaml += '    proxies: ' + JSON.stringify(['AUTO', ...proxyNames, 'DIRECT']) + '\n';
+    yaml += '  - name: AUTO\n';
+    yaml += '    type: url-test\n';
+    yaml += '    url: https://www.gstatic.com/generate_204\n';
+    yaml += '    interval: 600\n';
+    yaml += '    tolerance: 50\n';
+    yaml += '    proxies: ' + JSON.stringify(proxyNames) + '\n';
     yaml += '\nrules:\n';
     yaml += '  - DOMAIN-SUFFIX,local,DIRECT\n';
     yaml += '  - IP-CIDR,127.0.0.0/8,DIRECT\n';
@@ -954,7 +956,8 @@ function generateHomePage(scuValue) {
         }
         
         .form-group input,
-        .form-group textarea {
+        .form-group textarea,
+        .form-group select {
             width: 100%;
             padding: 14px 16px;
             font-size: 17px;
@@ -969,12 +972,31 @@ function generateHomePage(scuValue) {
         }
         
         .form-group input:focus,
-        .form-group textarea:focus {
+        .form-group textarea:focus,
+        .form-group select:focus {
             background: rgba(142, 142, 147, 0.16);
             border-color: #007AFF;
             transform: scale(1.005);
         }
         
+        .form-group select {
+            appearance: auto;
+            cursor: pointer;
+            color-scheme: light dark;
+        }
+
+        .list-item.locked {
+            opacity: 0.65;
+            cursor: default;
+            pointer-events: none;
+        }
+
+        .client-btn.native-btn {
+            width: 100%;
+            white-space: normal;
+            font-weight: 600;
+        }
+
         .form-group input::placeholder,
         .form-group textarea::placeholder {
             color: #86868b;
@@ -1300,13 +1322,15 @@ function generateHomePage(scuValue) {
             }
             
             .form-group input,
-            .form-group textarea {
+            .form-group textarea,
+            .form-group select {
                 background: rgba(142, 142, 147, 0.2);
                 color: #f5f5f7;
             }
             
             .form-group input:focus,
-            .form-group textarea:focus {
+            .form-group textarea:focus,
+            .form-group select:focus {
                 background: rgba(142, 142, 147, 0.25);
                 border-color: #5ac8fa;
             }
@@ -1381,18 +1405,36 @@ function generateHomePage(scuValue) {
             </div>
             
             <div class="form-group">
-                <label>WebSocket路径（可选）</label>
-                <input type="text" id="customPath" placeholder="留空则使用默认路径 /" value="/">
-                <small style="display: block; margin-top: 6px; color: #86868b; font-size: 13px;">自定义WebSocket路径，例如：/v2ray 或 /</small>
+                <label for="transport">传输协议</label>
+                <select id="transport" onchange="syncTransport()">
+                    <option value="ws">WebSocket</option>
+                    <option value="xhttp">XHTTP</option>
+                </select>
+                <small id="transportTip">选择与服务器入站一致的传输协议。</small>
             </div>
-            
+            <div class="form-group" id="modeGroup" hidden>
+                <label for="xhttpMode">XHTTP 模式</label>
+                <select id="xhttpMode" onchange="updateModeHint()">
+                    <option value="packet-up">packet-up · 分包上传</option>
+                    <option value="auto">auto · 自动选择</option>
+                    <option value="stream-up">stream-up · 流式上传</option>
+                    <option value="stream-one">stream-one · 单流双向传输</option>
+                </select>
+                <small id="modeHint"></small>
+            </div>
             <div class="form-group">
-                <label>
-                    <span class="info-icon" data-tip="填入原始订阅链接，自动获取流量信息并添加到响应头">i</span>
+                <label for="customPath">传输路径（可选）</label>
+                <input type="text" id="customPath" placeholder="留空则使用默认路径 /" value="/">
+                <small>填写服务端配置的完整路径，例如 /proxy。默认使用 /。</small>
+            </div>
+
+            <div class="form-group">
+                <label for="originalSub">
+                    <span class="info-icon" data-tip="订阅刷新时同步上传、下载、总额度和到期时间">i</span>
                     原始订阅链接（可选）
                 </label>
                 <input type="text" id="originalSub" placeholder="留空则不添加流量信息">
-                <small>填入原始订阅链接（如3X-UI面板订阅），自动添加流量信息到响应头</small>
+                <small>填写 3X-UI 的客户端订阅地址（HTTP 或 HTTPS），可同步剩余流量。面板地址和节点分享链接不适用。</small>
             </div>
             
             <div class="list-item" onclick="toggleSwitch('switchDomain')">
@@ -1448,13 +1490,15 @@ function generateHomePage(scuValue) {
             
             <div class="form-group" style="margin-top: 24px;">
                 <label>客户端选择</label>
+                <button type="button" id="mihomo" class="client-btn native-btn" onclick="generateClientLink('mihomo', 'Mihomo')">复制 Mihomo 原生订阅 · Clash Verge</button>
+                <small>直接生成 YAML，保留传输参数、UDP 和上游流量信息。</small>
                 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-top: 8px;">
                     <button type="button" class="client-btn" onclick="generateClientLink('clash', 'CLASH')">CLASH</button>
-                    <button type="button" class="client-btn" onclick="generateClientLink('clash', 'STASH')">STASH</button>
-                    <button type="button" class="client-btn" onclick="generateClientLink('surge', 'SURGE')">SURGE</button>
-                    <button type="button" class="client-btn" onclick="generateClientLink('sing-box', 'SING-BOX')">SING-BOX</button>
-                    <button type="button" class="client-btn" onclick="generateClientLink('loon', 'LOON')">LOON</button>
-                    <button type="button" class="client-btn" onclick="generateClientLink('quanx', 'QUANTUMULT X')" style="font-size: 13px;">QUANTUMULT X</button>
+                    <button type="button" data-converter class="client-btn" onclick="generateClientLink('clash', 'STASH')">STASH</button>
+                    <button type="button" data-converter class="client-btn" onclick="generateClientLink('surge', 'SURGE')">SURGE</button>
+                    <button type="button" data-converter class="client-btn" onclick="generateClientLink('sing-box', 'SING-BOX')">SING-BOX</button>
+                    <button type="button" data-converter class="client-btn" onclick="generateClientLink('loon', 'LOON')">LOON</button>
+                    <button type="button" data-converter class="client-btn" onclick="generateClientLink('quanx', 'QUANTUMULT X')" style="font-size: 13px;">QUANTUMULT X</button>
                     <button type="button" class="client-btn" onclick="generateClientLink('v2ray', 'V2RAY')">V2RAY</button>
                     <button type="button" class="client-btn" onclick="generateClientLink('v2ray', 'V2RAYNG')">V2RAYNG</button>
                     <button type="button" class="client-btn" onclick="generateClientLink('v2ray', 'NEKORAY')">NEKORAY</button>
@@ -1542,6 +1586,8 @@ function generateHomePage(scuValue) {
         };
         
         function toggleSwitch(id) {
+            if (document.getElementById(id).parentElement.classList.contains('locked')) return;
+            invalidateLink();
             const switchEl = document.getElementById(id);
             switches[id] = !switches[id];
             switchEl.classList.toggle('active');
@@ -1557,6 +1603,45 @@ function generateHomePage(scuValue) {
         }
         
         
+        function updateModeHint() {
+            const hints = {
+                'packet-up': '适合经过 CDN 或反向代理的连接。',
+                auto: '由客户端自动选择，实际行为取决于内核版本。',
+                'stream-up': '需要中间代理支持流式上传。',
+                'stream-one': '需要整条链路支持双向流，适合直连。'
+            };
+            document.getElementById('modeHint').textContent = hints[document.getElementById('xhttpMode').value];
+        }
+
+        // XHTTP 仅输出 VLESS + TLS，切回 WebSocket 时恢复用户原先的选择。
+        let wsSelection;
+        function syncTransport() {
+            const xhttp = document.getElementById('transport').value === 'xhttp';
+            document.getElementById('modeGroup').hidden = !xhttp;
+            document.getElementById('transportTip').textContent = xhttp
+                ? 'XHTTP 使用 VLESS + TLS。Clash Verge 请使用原生 Mihomo 订阅。'
+                : '选择与服务器入站一致的传输协议。';
+            const required = { switchVL: true, switchTJ: false, switchVM: false, switchTLS: true };
+            if (xhttp && !wsSelection) wsSelection = { ...switches };
+            for (const [id, value] of Object.entries(required)) {
+                if (xhttp) switches[id] = value;
+                else if (wsSelection) switches[id] = wsSelection[id] || (id === 'switchTLS' && switches.switchECH);
+                const el = document.getElementById(id);
+                el.classList.toggle('active', switches[id]);
+                el.parentElement.classList.toggle('locked', xhttp);
+            }
+            if (!xhttp) wsSelection = null;
+            document.querySelectorAll('[data-converter]').forEach(button => button.hidden = xhttp);
+            updateModeHint();
+        }
+
+        syncTransport();
+        // 参数修改后隐藏旧链接，避免把上一套协议的订阅误导入客户端。
+        function invalidateLink() {
+            document.getElementById('clientSubscriptionUrl').style.display = 'none';
+        }
+        document.querySelector('.card').addEventListener('input', invalidateLink);
+
         // 订阅转换地址（从服务器注入）
         const SUB_CONVERTER_URL = "${scu}";
         
@@ -1616,6 +1701,21 @@ function generateHomePage(scuValue) {
                 return;
             }
             
+            const network = document.getElementById('transport').value;
+            const xhttp = network === 'xhttp';
+            if (forcePort && !document.getElementById('forcePort').checkValidity()) {
+                alert('请填写 1 到 65535 之间的整数端口');
+                return;
+            }
+            if (xhttp && [80, 8080, 8880, 2052, 2082, 2086, 2095].includes(Number(forcePort))) {
+                alert('XHTTP 请使用 HTTPS 端口，例如 443 或 8443');
+                return;
+            }
+            if (!customPath.startsWith('/')) {
+                alert('传输路径应以 / 开头');
+                return;
+            }
+
             // 检查至少选择一个协议
             if (!switches.switchVL && !switches.switchTJ && !switches.switchVM) {
                 alert('请至少选择一个协议（VLESS、Trojan或VMess）');
@@ -1627,6 +1727,10 @@ function generateHomePage(scuValue) {
             
             const githubUrl = document.getElementById('githubUrl').value.trim();
             const originalSub = document.getElementById('originalSub').value.trim();
+            if (originalSub && (!URL.canParse(originalSub) || !['http:', 'https:'].includes(new URL(originalSub).protocol))) {
+                alert('请输入有效的 HTTP 或 HTTPS 客户端订阅地址');
+                return;
+            }
             
             const currentUrl = new URL(window.location.href);
             const baseUrl = currentUrl.origin;
@@ -1643,7 +1747,9 @@ function generateHomePage(scuValue) {
             }
             
             // 添加协议选择
-            if (switches.switchVL) subscriptionUrl += '&ev=yes';
+            subscriptionUrl += '&ev=' + (switches.switchVL ? 'yes' : 'no');
+            subscriptionUrl += '&transport=' + network;
+            if (xhttp) subscriptionUrl += '&mode=' + document.getElementById('xhttpMode').value;
             if (switches.switchTJ) subscriptionUrl += '&et=yes';
             if (switches.switchVM) subscriptionUrl += '&mess=yes';
             
@@ -1678,6 +1784,28 @@ function generateHomePage(scuValue) {
             let schemeUrl = '';
             let displayName = clientName || '';
             
+            // 原生订阅使用当前 Worker，避免第三方转换丢失 XHTTP 参数和流量响应头。
+            const native = clientType === 'mihomo' || (clientName === 'CLASH' && (xhttp || originalSub));
+            if (native) {
+                finalUrl += '&target=mihomo';
+                const result = document.getElementById('clientSubscriptionUrl');
+                result.textContent = finalUrl;
+                result.style.display = 'block';
+                if (clientType === 'mihomo') {
+                    navigator.clipboard?.writeText(finalUrl).then(() => {
+                        alert('Mihomo 原生订阅链接已复制');
+                    }).catch(() => alert('请手动复制下方订阅链接'));
+                } else {
+                    tryOpenApp('clash://install-config?url=' + encodeURIComponent(finalUrl), () => {
+                        navigator.clipboard?.writeText(finalUrl).catch(() => {});
+                    });
+                }
+                return;
+            }
+            if (xhttp && clientType !== 'v2ray') {
+                alert('请选择 Mihomo 或 V2Ray 原生订阅');
+                return;
+            }
             if (clientType === 'v2ray') {
                 finalUrl = subscriptionUrl;
                 const urlElement = document.getElementById('clientSubscriptionUrl');
@@ -1839,9 +1967,6 @@ export default {
             }
 
             // 从URL参数获取配置
-            epd = url.searchParams.get('epd') !== 'no';
-            epi = url.searchParams.get('epi') !== 'no';
-            egi = url.searchParams.get('egi') !== 'no';
             const piu = url.searchParams.get('piu') || defaultIPURL;
 
             // 协议选择
@@ -1871,7 +1996,10 @@ export default {
 
             // 强制覆盖端口
             const forcePortParam = url.searchParams.get('forcePort');
-            const forcePort = forcePortParam && parseInt(forcePortParam) > 0 && parseInt(forcePortParam) <= 65535 ? parseInt(forcePortParam) : null;
+            const forcePort = forcePortParam ? Number(forcePortParam) : null;
+            if (forcePort !== null && (!Number.isInteger(forcePort) || forcePort < 1 || forcePort > 65535)) {
+                return new Response('端口应为 1 到 65535 之间的整数', { status: 400 });
+            }
 
             // 自定义路径
             const customPath = url.searchParams.get('path') || '/';
